@@ -36,6 +36,7 @@ type Pool struct {
 	CheckAt  float64 // below this P(supported) the answer is sent back (Stop=verify)
 	Retries  int     // how many times an answer may be sent back (default 2)
 	Seed     int     // added to every sample's seed (noise runs)
+	Probe    bool    // try each edit candidate, run a check, undo; the picker sees the results
 	Snippets bool    // add the decision-only composition as a command candidate
 	Extract  bool    // add output lines as reply candidates (Reply=decide)
 }
@@ -46,6 +47,14 @@ type poolCand struct {
 	n      int    // how many samples proposed it (votes)
 	snip   string
 	greedy bool // proposed by sample 0
+	edit   *editCall
+	probe  string // what the check printed with this edit applied
+}
+
+// editCall is an edit_file tool call.
+type editCall struct {
+	Path, Old, New string
+	call           string // the tool call as the LLM wrote it (for the transcript)
 }
 
 const answerKey = "(stop running commands and answer the user now)"
@@ -234,19 +243,20 @@ func (a *Agent) TurnPool(ctx context.Context, task string) (reply string, err er
 // poolCandidates samples every prompt K times.
 func (a *Agent) poolCandidates(ctx context.Context, ts *turnState, p *Pool) (cmds, answers []*poolCand, err error) {
 	byText := map[string]*poolCand{}
-	add := func(list *[]*poolCand, text, source, snip string, greedy bool) {
+	add := func(list *[]*poolCand, text, source, snip string, greedy bool) *poolCand {
 		text = strings.TrimSpace(text)
 		if text == "" {
-			return
+			return nil
 		}
 		if c, ok := byText[text]; ok {
 			c.n++
 			c.greedy = c.greedy || greedy
-			return
+			return c
 		}
 		c := &poolCand{text: text, source: source, n: 1, snip: snip, greedy: greedy}
 		byText[text] = c
 		*list = append(*list, c)
+		return c
 	}
 	if a.G != nil && !a.Flow.Handoff.Disabled {
 		for _, spec := range p.Prompts {
@@ -280,6 +290,16 @@ func (a *Agent) poolCandidates(ctx context.Context, ts *turnState, p *Pool) (cmd
 				text, err := a.sample(ctx, ts, name, k, p.Seed)
 				if err != nil {
 					return nil, nil, err
+				}
+				if e := parseEdit(text); e != nil && mode != "answer" {
+					if c := add(&cmds, e.display(), name, "(llm)", k == 0); c != nil {
+						c.edit = e
+					}
+					continue
+				}
+				if cmd := shimTool(text); cmd != "" && mode != "answer" {
+					add(&cmds, cmd, name, "(llm)", k == 0)
+					continue
 				}
 				kind, body := parseMove(text)
 				switch mode {
@@ -385,10 +405,19 @@ func (a *Agent) poolNext(ctx context.Context, ts *turnState, p *Pool, cands []*p
 	if len(cands) == 1 && !canAnswer {
 		return cands[0], 1, nil
 	}
+	if p.Probe {
+		if err := a.probeEdits(ctx, ts, cands); err != nil {
+			return nil, 0, err
+		}
+	}
 	options := map[string]any{}
 	keyOf := map[string]*poolCand{}
 	for _, c := range cands {
-		k := uniqueKey(trimKey(c.text), keyOf)
+		key := trimKey(c.text)
+		if c.probe != "" {
+			key += "\n[result of checking this edit: " + c.probe + "]"
+		}
+		k := uniqueKey(key, keyOf)
 		keyOf[k] = c
 		options[k] = nil
 	}
@@ -432,6 +461,13 @@ func uniqueKey[V any](k string, used map[string]V) string {
 
 func (a *Agent) poolRun(ctx context.Context, ts *turnState, c *poolCand, prob float64) error {
 	a.emit("exec", c.text, prob)
+	if c.edit != nil {
+		output, code := a.applyEdit(ctx, c.edit)
+		ts.steps = append(ts.steps, Step{Action: "edit_file", Text: c.text, Call: c.edit.call, ExitCode: &code, Output: output})
+		a.Trace.Add(trace.Record{Kind: trace.KindStep, Turn: a.turn, Step: ts.step, Action: "edit_file", Snippet: c.snip, Text: c.text,
+			Prov: []trace.Prov{{Source: "llm", Chars: len(c.edit.New)}}, ExitCode: &code, Output: output})
+		return nil
+	}
 	secs := a.Flow.Limits.CommandSecs
 	if secs == 0 {
 		secs = 30
@@ -528,13 +564,19 @@ func (a *Agent) poolReply(ctx context.Context, ts *turnState, p *Pool, final, ea
 	keyOf := map[string]*poolCand{}
 	for _, c := range cands {
 		k := trimKey(c.text)
-		if _, dup := keyOf[k]; dup || len(options) >= 200 {
+		if _, dup := keyOf[k]; dup || len(options) >= 60 {
 			continue
 		}
 		keyOf[k] = c
 		options[k] = nil
 	}
-	out, err := a.ask(ctx, ts, p.Answer, "pool:answer", a.views(ts).With("options", options))
+	// the reply choice sees only the last steps: a long transcript plus many
+	// options overflowed d1's GPU memory (heldout4, 2026-12-02)
+	v := a.views(ts)
+	if st, ok := v["steps"].([]Step); ok && len(st) > 3 {
+		v["steps"] = st[len(st)-3:]
+	}
+	out, err := a.ask(ctx, ts, p.Answer, "pool:answer", v.With("options", options))
 	if err != nil {
 		return "", err
 	}
@@ -590,4 +632,276 @@ func (a *Agent) nativeAct(ctx context.Context, ts *turnState, g llm.Generator, k
 	}
 	a.Trace.Add(trace.Record{Kind: trace.KindLLM, Turn: a.turn, Step: ts.step, MS: ms(t), Template: "native", Text: text, GenTokens: n, Role: fmt.Sprintf("sample:%d", k)})
 	return cmd, ans, nil
+}
+
+// toolParams reads LFM3's native tool call: <function=NAME> then
+// <parameter=K>\nV\n</parameter> blocks.
+func toolParams(s string) (string, map[string]string, bool) {
+	i := strings.Index(s, "<function=")
+	if i < 0 {
+		return "", nil, false
+	}
+	rest := s[i+len("<function="):]
+	j := strings.Index(rest, ">")
+	if j < 0 {
+		return "", nil, false
+	}
+	name := rest[:j]
+	rest = rest[j+1:]
+	params := map[string]string{}
+	for {
+		k := strings.Index(rest, "<parameter=")
+		if k < 0 {
+			break
+		}
+		rest = rest[k+len("<parameter="):]
+		e := strings.Index(rest, ">")
+		if e < 0 {
+			break
+		}
+		key := rest[:e]
+		rest = rest[e+1:]
+		end := strings.Index(rest, "</parameter>")
+		val := rest
+		if end >= 0 {
+			val, rest = rest[:end], rest[end+len("</parameter>"):]
+		} else {
+			rest = ""
+		}
+		// the format puts the value on its own lines
+		val = strings.TrimPrefix(val, "\n")
+		val = strings.TrimSuffix(val, "\n")
+		params[key] = val
+		if end < 0 {
+			break
+		}
+	}
+	return name, params, true
+}
+
+// parseEdit returns the edit_file call in an LLM reply, if any.
+func parseEdit(s string) *editCall {
+	name, ps, ok := toolParams(s)
+	if !ok || name != "edit_file" || ps["path"] == "" {
+		return nil
+	}
+	e := &editCall{Path: strings.TrimSpace(ps["path"]), Old: ps["old"], New: ps["new"]}
+	e.call = "<function=edit_file>\n<parameter=path>\n" + e.Path + "\n</parameter>\n<parameter=old>\n" + e.Old +
+		"\n</parameter>\n<parameter=new>\n" + e.New + "\n</parameter>\n</function>"
+	return e
+}
+
+// display is how an edit appears to the decision model and in traces.
+func (e *editCall) display() string {
+	if e.Old == "" {
+		return "edit_file " + e.Path + " (write the whole file):\n" + e.New
+	}
+	return "edit_file " + e.Path + "\nreplace:\n" + e.Old + "\nwith:\n" + e.New
+}
+
+// applyEdit performs an edit_file call on the edit buffer (and the guest).
+func (a *Agent) applyEdit(ctx context.Context, e *editCall) (string, int) {
+	path := relPath(e.Path)
+	var data string
+	if e.Old == "" {
+		data = e.New
+		if !strings.HasSuffix(data, "\n") {
+			data += "\n"
+		}
+	} else {
+		b, err := a.W.ReadFile(path)
+		if err != nil {
+			return fmt.Sprintf("error: cannot read %s: %v", path, err), 1
+		}
+		cur := string(b)
+		switch n := strings.Count(cur, e.Old); {
+		case n == 0:
+			// tolerate a difference in trailing whitespace per line
+			if alt := matchLoose(cur, e.Old); alt != "" {
+				e.Old = alt
+			} else {
+				return fmt.Sprintf("error: old text not found in %s (copy it exactly, with indentation; read the file again first)", path), 1
+			}
+		case n > 1:
+			return fmt.Sprintf("error: old text appears %d times in %s; include more surrounding lines", n, path), 1
+		}
+		data = strings.Replace(cur, e.Old, e.New, 1)
+	}
+	before, _ := a.W.ReadFile(path)
+	if err := a.W.WriteFile(ctx, path, []byte(data)); err != nil {
+		return "error: " + err.Error(), 1
+	}
+	d := sandbox.UnifiedDiff(path, string(before), data, before == nil, false)
+	return "edited " + path + "\n" + clip(d, 30, 2000), 0
+}
+
+// matchLoose finds old in cur ignoring trailing spaces on each line; it
+// returns the exact text of cur that matched, or "".
+func matchLoose(cur, old string) string {
+	norm := func(s string) []string {
+		ls := strings.Split(s, "\n")
+		for i := range ls {
+			ls[i] = strings.TrimRight(ls[i], " \t")
+		}
+		return ls
+	}
+	cl, ol := strings.Split(cur, "\n"), norm(strings.Trim(old, "\n"))
+	cn := norm(cur)
+	if len(ol) == 0 {
+		return ""
+	}
+	found := ""
+	for i := 0; i+len(ol) <= len(cn); i++ {
+		ok := true
+		for j := range ol {
+			if cn[i+j] != ol[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if found != "" {
+				return "" // ambiguous
+			}
+			found = strings.Join(cl[i:i+len(ol)], "\n")
+		}
+	}
+	return found
+}
+
+// shimTool maps tools the LLM invents (it was trained with richer tool sets)
+// onto shell commands: read_file -> cat -n, list_dir -> ls, grep/search -> rg.
+// Returns "" for run_command, edit_file and plain text.
+func shimTool(s string) string {
+	name, ps, ok := toolParams(s)
+	if !ok {
+		return ""
+	}
+	q := func(v string) string { return "'" + strings.ReplaceAll(strings.TrimSpace(v), "'", `'\''`) + "'" }
+	path := ps["path"]
+	if path == "" {
+		path = ps["file"]
+	}
+	if path == "" {
+		path = ps["file_path"]
+	}
+	switch name {
+	case "run_command", "edit_file":
+		return ""
+	case "read_file", "view_file", "open_file", "cat", "view", "read":
+		if path != "" {
+			return "cat -n " + q(path)
+		}
+	case "list_dir", "list_files", "ls", "list_directory":
+		if path == "" {
+			path = "."
+		}
+		return "ls -la " + q(path)
+	case "grep", "search", "search_files", "rg", "find_in_files":
+		pat := ps["pattern"]
+		if pat == "" {
+			pat = ps["query"]
+		}
+		if pat != "" {
+			if path == "" {
+				path = "."
+			}
+			return "rg -n " + q(pat) + " " + q(path)
+		}
+	}
+	if c := ps["command"]; c != "" { // an unknown tool that still carries a command
+		return strings.TrimSpace(c)
+	}
+	return ""
+}
+
+// probeEdits applies each edit candidate in turn, runs a check, records a
+// short result on the candidate and restores the file. Only worth it when
+// there is a choice to make (two or more candidates, one an edit).
+func (a *Agent) probeEdits(ctx context.Context, ts *turnState, cands []*poolCand) error {
+	nEdit := 0
+	for _, c := range cands {
+		if c.edit != nil {
+			nEdit++
+		}
+	}
+	if nEdit == 0 || len(cands) < 2 {
+		return nil
+	}
+	for _, c := range cands {
+		if c.edit == nil {
+			continue
+		}
+		path := relPath(c.edit.Path)
+		before, err := a.W.ReadFile(path)
+		if err != nil {
+			c.probe = "the file does not exist"
+			continue
+		}
+		e := *c.edit
+		out, code := a.applyEdit(ctx, &e)
+		if code != 0 {
+			c.probe = "the edit cannot be applied: " + firstLine(strings.TrimPrefix(out, "error: "), 160)
+			continue
+		}
+		cmd := probeCommand(ts, path, a.Files)
+		r, err := a.W.Exec(ctx, cmd, sandbox.ExecOptions{Timeout: 60 * time.Second})
+		if werr := a.W.WriteFile(ctx, path, before); werr != nil {
+			return werr
+		}
+		if err != nil {
+			return err
+		}
+		res := strings.TrimSpace(r.Stdout + r.Stderr)
+		lines := strings.Split(res, "\n")
+		if len(lines) > 4 {
+			lines = lines[len(lines)-4:]
+		}
+		c.probe = fmt.Sprintf("`%s` exited %d: %s", cmd, r.ExitCode, clip(strings.Join(lines, " | "), 4, 300))
+		a.Trace.Add(trace.Record{Kind: trace.KindStep, Turn: a.turn, Step: ts.step, Action: "probe", Text: c.text, Output: c.probe})
+	}
+	return nil
+}
+
+// probeCommand picks the check for an edit: the latest test run in this
+// turn, else the project's Python tests, plus a syntax check of the file.
+func probeCommand(ts *turnState, path string, files []string) string {
+	var test string
+	for i := len(ts.steps) - 1; i >= 0 && test == ""; i-- {
+		t := ts.steps[i].Text
+		isTest := false
+		for _, m := range []string{"unittest", "pytest", "go test", "npm test", "make test", "cargo test"} {
+			isTest = isTest || strings.Contains(t, m)
+		}
+		if ts.steps[i].Action == "run_command" && isTest && !strings.Contains(t, "<<") && !strings.Contains(t, "sed -i") {
+			test = t
+		}
+	}
+	if test == "" {
+		for _, f := range files {
+			if strings.HasPrefix(f, "tests/") && strings.HasSuffix(f, ".py") {
+				test = "python3 -m unittest discover -s tests -q 2>&1"
+				break
+			}
+		}
+	}
+	var parts []string
+	if strings.HasSuffix(path, ".py") {
+		parts = append(parts, "python3 -m py_compile "+path)
+	}
+	if test != "" {
+		parts = append(parts, test)
+	}
+	if len(parts) == 0 {
+		return "cat " + path + " | head -40"
+	}
+	return strings.Join(parts, " && ")
+}
+
+// relPath turns the paths models write (/work/x, ./x, /x) into project paths.
+func relPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.TrimPrefix(p, "/work/")
+	p = strings.TrimPrefix(p, "./")
+	return strings.TrimLeft(p, "/")
 }

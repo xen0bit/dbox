@@ -85,6 +85,7 @@ type Entry struct {
 type Step struct {
 	Action   string `json:"action"`
 	Text     string `json:"text"`
+	Call     string `json:"call,omitempty"` // the native tool call, when it was not run_command (LLM templates render it)
 	ExitCode *int   `json:"exit_code,omitempty"`
 	Output   string `json:"output"`
 }

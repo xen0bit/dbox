@@ -122,6 +122,7 @@ func evalRun(ctx context.Context, args []string) error {
 	poolStopAt := fs.Float64("stop-at", 0.5, "pool: pool_stop P(done) threshold")
 	poolCheckAt := fs.Float64("check-at", 0.5, "pool: stop=verify sends an answer back below this P(supported)")
 	poolSeed := fs.Int("seed", 0, "pool: seed offset for samples")
+	poolProbe := fs.Bool("probe", false, "pool: try each edit candidate, run a check, undo; the picker sees the results")
 	poolReply := fs.String("reply", "greedy", "pool: which reply: greedy | decide")
 	var nodes multiFlag
 	fs.Var(&nodes, "node", "template version override NAME@VER (repeatable)")
@@ -224,8 +225,8 @@ func evalRun(ctx context.Context, args []string) error {
 	var pool *agent.Pool
 	if *arch == "pool" {
 		pool = &agent.Pool{K: *poolK, Prompts: strings.Split(*poolPrompts, ","), Snippets: *poolSnip, Extract: *poolExtract,
-			Select: *poolSelect, Stop: *poolStop, StopAt: *poolStopAt, Reply: *poolReply, CheckAt: *poolCheckAt, Seed: *poolSeed}
-		meta.Arch = fmt.Sprintf("pool k=%d prompts=%s select=%s stop=%s@%.2f/check@%.2f reply=%s snippets=%v extract=%v seed=%d", *poolK, *poolPrompts, *poolSelect, *poolStop, *poolStopAt, *poolCheckAt, *poolReply, *poolSnip, *poolExtract, *poolSeed)
+			Select: *poolSelect, Stop: *poolStop, StopAt: *poolStopAt, Reply: *poolReply, CheckAt: *poolCheckAt, Seed: *poolSeed, Probe: *poolProbe}
+		meta.Arch = fmt.Sprintf("pool k=%d prompts=%s select=%s stop=%s@%.2f/check@%.2f reply=%s snippets=%v extract=%v seed=%d probe=%v", *poolK, *poolPrompts, *poolSelect, *poolStop, *poolStopAt, *poolCheckAt, *poolReply, *poolSnip, *poolExtract, *poolSeed, *poolProbe)
 		writeMeta()
 	}
 	r := &eval.Runner{Pool: pool, DenyLLM: deny, Oracle: orc, BenchDir: *bench, T: t, Flow: *flow, D: d, G: g, Versions: overrides, Wasm: wasm, Store: store, Grow: *grow,
