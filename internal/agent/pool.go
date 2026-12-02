@@ -284,7 +284,7 @@ func (a *Agent) poolCandidates(ctx context.Context, ts *turnState, p *Pool) (cmd
 				kind, body := parseMove(text)
 				switch mode {
 				case "run":
-					kind, body = "run", oneLine(stripToolCall(text))
+					kind, body = "run", strings.TrimSpace(stripToolCall(text))
 				case "answer":
 					kind, body = "answer", strings.TrimSpace(text)
 				case "mixed":
@@ -331,7 +331,7 @@ func stripToolCall(s string) string {
 func parseMove(s string) (string, string) {
 	s = strings.TrimSpace(s)
 	if strings.Contains(s, "<parameter=command>") {
-		return "run", oneLine(stripToolCall(s))
+		return "run", strings.TrimSpace(stripToolCall(s))
 	}
 	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSpace(strings.TrimPrefix(s, "sh"))
@@ -339,7 +339,7 @@ func parseMove(s string) (string, string) {
 	switch {
 	case strings.HasPrefix(up, "RUN:"):
 		cmd := strings.TrimSpace(s[4:])
-		cmd = strings.Trim(oneLine(cmd), "`")
+		cmd = strings.TrimSpace(strings.Trim(cmd, "`"))
 		return "run", cmd
 	case strings.HasPrefix(up, "ANSWER:"):
 		return "answer", strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s[7:]), "```"))
@@ -388,10 +388,7 @@ func (a *Agent) poolNext(ctx context.Context, ts *turnState, p *Pool, cands []*p
 	options := map[string]any{}
 	keyOf := map[string]*poolCand{}
 	for _, c := range cands {
-		k := trimKey(c.text)
-		if _, dup := keyOf[k]; dup {
-			continue
-		}
+		k := uniqueKey(trimKey(c.text), keyOf)
 		keyOf[k] = c
 		options[k] = nil
 	}
@@ -414,11 +411,23 @@ func (a *Agent) poolNext(ctx context.Context, ts *turnState, p *Pool, cands []*p
 	return c, o.Prob, nil
 }
 
+// trimKey shortens a long candidate for use as a choice option, keeping its
+// head and tail (edit commands often differ only at the end).
 func trimKey(s string) string {
-	if len(s) > 240 {
-		return s[:240] + "…"
+	if len(s) > 400 {
+		return s[:200] + " … " + s[len(s)-180:]
 	}
 	return s
+}
+
+// uniqueKey makes k distinct from the keys already used.
+func uniqueKey[V any](k string, used map[string]V) string {
+	for i := 2; ; i++ {
+		if _, ok := used[k]; !ok {
+			return k
+		}
+		k = fmt.Sprintf("%s (variant %d)", k, i)
+	}
 }
 
 func (a *Agent) poolRun(ctx context.Context, ts *turnState, c *poolCand, prob float64) error {

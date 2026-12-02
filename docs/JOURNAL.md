@@ -153,3 +153,31 @@ LFM3 runs its own loop; one decision is handed to the decision model.
 - What works: **LLM proposes K, the decision model picks** (pool --k 4 --select decide).
   Next: diversify the pool (prompt variants), fix the mixed-model stop rule, measure pool
   coverage (is a right command among the K?), cost (4x LLM decode) vs a bigger LLM.
+
+## 2026-12-02 — bug: pool cut LLM commands to their first line
+`oneLine()` in the pool's parse truncated every multi-line command (heredocs,
+`python3 -c "..."`), so multi-line edits never ran. Runs before the fix under-count
+edits; heldout3 rerun below. Long candidates now show head + tail to the picker and
+colliding keys are made unique (previously dropped).
+| heldout3 (after fix) | pass | vs LFM3 alone |
+|---|---|---|
+| LFM3 alone | 14 | |
+| LFM3 k=4 vote | 15 | fixed 2, broke 1 |
+| LFM3 k=4, d1-2B picks | 17 | fixed 3, broke 0 |
+
+## 2026-12-02 — heldout4 (fixture tasker, 20 harder tasks)
+Edits checked by hidden asserts (each check verified: fails on the fixture, passes on a
+reference fix), 1500-line log analysis, dev/prod traps, a 2-turn edit.
+| condition | pass | edit (7) | notes |
+|---|---|---|---|
+| LFM3 alone | 7 | 0 | |
+| LFM3 k=4 vote | 8 | 0 | vs alone: fixed 1, broke 0 |
+| LFM3 k=4, d1-2B picks (2 seeds) | 8, 8 | 1, 2 | vs alone: fixed 5/4, broke 4/3 (churn, no net gain) |
+| Gemma-4-E4B native alone | 5 | 0 | |
+| snippet flow + LFM3 | 2 | 0 | |
+- The suite splits: every setup is at 25-40%, so there is room to push.
+- Edits are the wall: multi-line code changes through `run_command` (sed/heredoc/python)
+  are beyond LFM3 1.7B; the picker cannot pick a working edit that was never sampled.
+- d1 picking helps on heldout3 but churns on heldout4 (wins on compute/edits, loses on
+  multihop). Next levers: an edit tool (str_replace) instead of shell edits; execution
+  feedback for edit candidates (run tests, pick by result); more diverse proposers.

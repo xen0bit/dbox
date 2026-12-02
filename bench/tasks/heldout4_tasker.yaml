@@ -1,0 +1,151 @@
+# HELD OUT batch D (harder): fixture tasker. Multi-step debugging, features
+# checked by hidden asserts, multi-file refactors, log analysis over 1500
+# lines, dev/prod config traps, multi-turn. Written 2026-12-02 after the best
+# pool setup reached 16-17/20 on heldout3. Look at aggregates only.
+id: h4-fix-schedule
+fixture: fixtures/tasker
+prompt: The test suite has a failure. Find the cause in the code (not the tests) and fix it so every test passes.
+check:
+  changed: [tasker/schedule.py]
+  script: python3 -m unittest discover -s tests -q 2>&1 | tail -1 | grep -q '^OK' && grep -q 'datetime(2026, 1, 1, 10, 0)), datetime(2026, 1, 1, 11, 0)' tests/test_schedule.py
+tags: [heldout4, edit, debug]
+---
+id: h4-priority-zero
+fixture: fixtures/tasker
+prompt: The docstring of runnable() in tasker/jobs.py says priority 0 jobs still run (last), but they are dropped. Fix runnable so they are included; disabled jobs must still be excluded.
+check:
+  changed: [tasker/jobs.py]
+  script: |
+    python3 -c "
+    from tasker.jobs import Job, runnable
+    r = [j.name for j in runnable([Job('a', 60, 0), Job('b', 60, 2), Job('c', 60, 0, False)])]
+    assert sorted(r) == ['a', 'b'], r
+    " && python3 -m unittest discover -s tests -q 2>&1 | grep -v 'test_exactly_on_a_run' | grep -q 'Ran'
+tags: [heldout4, edit]
+---
+id: h4-duration-combo
+fixture: fixtures/tasker
+prompt: Make parse_duration in tasker/duration.py also accept combined durations like "1h30m" and "2m5s" (single units like "90s" must keep working).
+check:
+  changed: [tasker/duration.py]
+  script: |
+    python3 -c "
+    from tasker.duration import parse_duration as p
+    assert p('1h30m') == 5400, p('1h30m')
+    assert p('2m5s') == 125
+    assert p('90s') == 90 and p('2h') == 7200 and p('1d') == 86400
+    assert p('1d2h') == 93600
+    "
+tags: [heldout4, edit, feature]
+---
+id: h4-prod-timeout
+fixture: fixtures/tasker
+prompt: What is the runner timeout in production?
+check: {answer: '15\s*m|15 minutes|\b900\b', unchanged: true}
+tags: [heldout4, multihop]
+---
+id: h4-plan-third
+fixture: fixtures/tasker
+prompt: Run the plan command. Which job is third in the run order?
+check: {answer: 'export-metrics', unchanged: true}
+tags: [heldout4, run]
+---
+id: h4-most-failed
+fixture: fixtures/tasker
+prompt: According to logs/runs.log, which job failed most often, and how many times?
+check: {answer_all: ['mail-queue', '\b20\b'], unchanged: true}
+tags: [heldout4, compute, log]
+---
+id: h4-backup-failures
+fixture: fixtures/tasker
+prompt: How many runs of backup-db failed in logs/runs.log?
+check: {answer: '\b15\b', unchanged: true}
+tags: [heldout4, compute, log]
+---
+id: h4-first-fail-after-restart
+fixture: fixtures/tasker
+prompt: The log has a scheduler restart. Which job had the first FAILED run after that restart, and when?
+check: {answer_all: ['warm-thumbnails', '2026-11-14T00:59'], unchanged: true}
+tags: [heldout4, compute, log]
+---
+id: h4-avg-sync
+fixture: fixtures/tasker
+prompt: What is the average duration of the successful sync-users runs in logs/runs.log, in seconds rounded to one decimal?
+check: {answer: '56\.8', unchanged: true}
+tags: [heldout4, compute, log]
+---
+id: h4-disabled
+fixture: fixtures/tasker
+prompt: Which jobs are disabled?
+check: {answer_all: ['warm-thumbnails', 'audit-trail', 'geo-refresh'], unchanged: true}
+tags: [heldout4, compute]
+---
+id: h4-nightly-enabled
+fixture: fixtures/tasker
+prompt: How many enabled jobs have the tag nightly?
+check: {answer: '\b4\b|\bfour\b', unchanged: true}
+tags: [heldout4, compute]
+---
+id: h4-backoff-dev
+fixture: fixtures/tasker
+prompt: With the default settings, how many seconds does backoff() wait before retry attempt 6?
+check: {answer: '\b300\b', not_answer: '\b320\b(?!.*\b300\b)', unchanged: true}
+tags: [heldout4, multihop]
+---
+id: h4-backoff-prod
+fixture: fixtures/tasker
+prompt: In production, what delay does backoff() give for attempt 3?
+check: {answer: '\b160\b', unchanged: true}
+tags: [heldout4, multihop]
+---
+id: h4-max-backoff-dedup
+fixture: fixtures/tasker
+prompt: MAX_BACKOFF is defined both in tasker/retry.py and tasker/config.py. Keep only the one in config.py and make retry.py use it.
+check:
+  changed: [tasker/retry.py]
+  script: test "$(grep -rn '^MAX_BACKOFF *=' tasker | wc -l)" = 1 && grep -q '^MAX_BACKOFF = 300' tasker/config.py && python3 -c "from tasker.retry import backoff; assert backoff(10, 5) == 300; assert backoff(1, 5) == 10"
+tags: [heldout4, edit, refactor]
+---
+id: h4-next-nightly
+fixture: fixtures/tasker
+prompt: If the clock is pinned to 2026-12-01T10:00, when is the next run of nightly-report?
+check: {answer: '2026-12-02T00:00|2026-12-02 00:00|midnight', unchanged: true}
+tags: [heldout4, run]
+---
+id: h4-retry-base-double
+fixture: fixtures/tasker
+prompts:
+  - What is the retry base delay in the dev config?
+  - Double it.
+check:
+  changed: [config/dev.toml]
+  script: python3 -c "import tomllib; c = tomllib.load(open('config/dev.toml', 'rb')); assert c['retry']['base_delay'] == 10, c; assert tomllib.load(open('config/prod.toml', 'rb'))['retry']['base_delay'] == 20"
+tags: [heldout4, edit, multiturn]
+---
+id: h4-cli-count
+fixture: fixtures/tasker
+prompt: Add a `count` subcommand to the CLI that prints just the number of enabled jobs.
+check:
+  changed: [tasker/cli.py]
+  script: test "$(python3 -m tasker.cli count)" = 22 && python3 -m tasker.cli plan | head -1 | grep -q archive-orders
+tags: [heldout4, edit, feature]
+---
+id: h4-unused-func
+fixture: fixtures/tasker
+prompt: Which functions in tasker/queue.py are never called anywhere else in the project?
+check: {answer_all: ['by_tag', 'heaviest'], not_answer: 'order\(\) is never|\border\b is (never|not) (called|used)', unchanged: true}
+tags: [heldout4, search]
+---
+id: h4-env-var
+fixture: fixtures/tasker
+prompt: Which environment variable selects the config file, and what is used when it is not set?
+check: {answer_all: ['TASKER_ENV', '\bdev\b'], unchanged: true}
+tags: [heldout4, multihop]
+---
+id: h4-rename-interval
+fixture: fixtures/tasker
+prompt: Rename the Job field `interval` to `every` in the code and tests (keep the "interval" key in data/jobs.json working).
+check:
+  changed: [tasker/jobs.py, tasker/schedule.py, tasker/queue.py, tasker/cli.py]
+  script: "! grep -rn '\\.interval\\b\\|^    interval:' tasker tests && python3 -m tasker.cli plan >/dev/null && python3 -c \"from tasker.jobs import load_jobs; j = load_jobs()[0]; assert j.every > 0\""
+tags: [heldout4, edit, refactor, multifile]

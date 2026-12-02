@@ -1,0 +1,180 @@
+[
+  {
+    "name": "backup-db",
+    "interval": "12h",
+    "priority": 5,
+    "tags": [
+      "cache",
+      "billing"
+    ]
+  },
+  {
+    "name": "sync-users",
+    "interval": "1d",
+    "priority": 5,
+    "tags": [
+      "db",
+      "billing"
+    ]
+  },
+  {
+    "name": "nightly-report",
+    "interval": "1d",
+    "priority": 2,
+    "tags": [
+      "nightly",
+      "mail"
+    ]
+  },
+  {
+    "name": "rotate-logs",
+    "interval": "10m",
+    "priority": 2,
+    "tags": [
+      "db"
+    ]
+  },
+  {
+    "name": "send-digest",
+    "interval": "10m",
+    "priority": 2,
+    "tags": [
+      "billing",
+      "nightly"
+    ]
+  },
+  {
+    "name": "cleanup-tmp",
+    "interval": "6h",
+    "priority": 2,
+    "tags": [
+      "billing",
+      "ops"
+    ]
+  },
+  {
+    "name": "index-search",
+    "interval": "15m",
+    "priority": 2
+  },
+  {
+    "name": "refresh-cache",
+    "interval": "1d",
+    "priority": 0
+  },
+  {
+    "name": "check-certs",
+    "interval": "5m",
+    "priority": 1
+  },
+  {
+    "name": "export-metrics",
+    "interval": "5m",
+    "priority": 5,
+    "tags": [
+      "mail"
+    ]
+  },
+  {
+    "name": "prune-sessions",
+    "interval": "12h",
+    "priority": 2
+  },
+  {
+    "name": "warm-thumbnails",
+    "interval": "1d",
+    "priority": 1,
+    "enabled": false,
+    "tags": [
+      "mail",
+      "cache"
+    ]
+  },
+  {
+    "name": "billing-close",
+    "interval": "5m",
+    "priority": 3
+  },
+  {
+    "name": "audit-trail",
+    "interval": "12h",
+    "priority": 3,
+    "enabled": false,
+    "tags": [
+      "cache"
+    ]
+  },
+  {
+    "name": "ping-upstream",
+    "interval": "1d",
+    "priority": 5
+  },
+  {
+    "name": "compact-db",
+    "interval": "1h",
+    "priority": 1
+  },
+  {
+    "name": "mail-queue",
+    "interval": "1d",
+    "priority": 1
+  },
+  {
+    "name": "geo-refresh",
+    "interval": "10m",
+    "priority": 2,
+    "enabled": false
+  },
+  {
+    "name": "sitemap-build",
+    "interval": "6h",
+    "priority": 0,
+    "tags": [
+      "cache"
+    ]
+  },
+  {
+    "name": "vacuum-stats",
+    "interval": "10m",
+    "priority": 0,
+    "tags": [
+      "nightly",
+      "db"
+    ]
+  },
+  {
+    "name": "reindex-tags",
+    "interval": "30m",
+    "priority": 0,
+    "tags": [
+      "cache"
+    ]
+  },
+  {
+    "name": "purge-trash",
+    "interval": "6h",
+    "priority": 2
+  },
+  {
+    "name": "fx-rates",
+    "interval": "30m",
+    "priority": 5,
+    "tags": [
+      "mail",
+      "billing"
+    ]
+  },
+  {
+    "name": "health-scan",
+    "interval": "10m",
+    "priority": 1,
+    "tags": [
+      "nightly"
+    ]
+  },
+  {
+    "name": "archive-orders",
+    "interval": "6h",
+    "priority": 5
+  }
+]

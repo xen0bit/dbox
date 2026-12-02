@@ -1,0 +1,7 @@
+[runner]
+timeout = "90s"
+workers = 2
+
+[retry]
+base_delay = 5
+attempts = 3
