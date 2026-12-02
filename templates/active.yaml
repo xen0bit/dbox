@@ -1,0 +1,26 @@
+# Which version of each template is live. `dbox cal` and `dbox eval` can
+# override any of these per run (--node router@v02) without editing this file.
+flow: agent
+nodes:
+  router: v01
+  pick: v02
+  fill: v03
+  verify: v01
+  edit_path: v02
+  locate_chunk: v01
+  locate_line: v01
+  locate_end: v01
+  recall: v02
+  choose_item: v01
+  whole_field: v01
+  pool_next: v01
+  pool_answer: v01
+  pool_stop: v01
+  pool_check: v01
+llm:
+  propose: v01
+  write_block: v02
+  write_reply: v02
+  describe: v02
+  pool_step: v01
+  act: v01

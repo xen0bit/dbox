@@ -1,0 +1,20 @@
+node: locate_end
+version: v01
+parent: ""
+note: The block to rewrite starts at the located line; choose where it ends.
+
+state:
+  task: "{{ .task }}"
+  file: "{{ .file_path }}"
+  first_line_to_change: "{{ .first_line }}"
+
+questions:
+  last:
+    type: choice
+    instructions: >
+      To do `task`, a block of lines starting at `first_line_to_change` must be
+      rewritten. Which is the last line of that block?
+    criteria: "{{ .options }}"
+
+readout:
+  last: {min_prob: 0.3}

@@ -1,0 +1,21 @@
+node: pool_answer
+version: v01
+parent: ""
+note: Pool architecture. One choice over candidate replies (LLM answers, lines cut from outputs).
+
+state:
+  task: "{{ .task }}"
+  steps_taken_so_far: "{{ .steps }}"
+  files_changed_so_far: "{{ .changed }}"
+
+questions:
+  answer:
+    type: choice
+    instructions: >
+      Judged only by what `steps_taken_so_far` shows, which of these replies
+      correctly and completely answers `task` (or reports the change that was
+      made)? Prefer a reply that states the exact value or name asked for.
+    criteria: "{{ .options }}"
+
+readout:
+  answer: {}

@@ -1,0 +1,25 @@
+name: write_block
+version: v02
+parent: v01
+note: Shows numbered lines around the block (indentation, context); v01 showed only the block.
+max_tokens: 512
+temperature: 0
+prefill: "```\n"
+stop: ["```", "<|im_end|>"]
+messages:
+  - role: system
+    content: >
+      You edit code. Given part of a file and a task, rewrite the requested
+      lines so the task is done. Keep the original indentation. Output only
+      the new lines, without line numbers.
+  - role: user
+    content: |
+      Task: {{ .task }}
+      File {{ .file.path }}, around the change:
+      ```
+      {{ .around }}
+      ```
+      Rewrite lines {{ .block_first }}-{{ .block_last }}:
+      ```
+      {{ .block }}
+      ```

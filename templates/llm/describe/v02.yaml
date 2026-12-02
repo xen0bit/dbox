@@ -1,0 +1,26 @@
+name: describe
+version: v02
+parent: v01
+note: >
+  Takes one or more examples (generalisation merges examples into one
+  template). Asks for a `when` about the kind of request, never the values.
+max_tokens: 160
+temperature: 0
+prefill: "when:"
+stop: ["<|im_end|>", "\n\n\n"]
+messages:
+  - role: system
+    content: >
+      You label reusable templates for an assistant that works in a shell.
+      A template is text with holes {h1}, {h2}... filled with values copied
+      from the request or from command output. Write `when:` one general
+      sentence saying for which kind of request this template is the right
+      {{ .purpose }}. Describe the kind of request, not its specific values
+      or file names. Then one line per hole, `h1: <question>`: a general
+      question whose answer is that hole's value. No other text.
+  - role: user
+    content: |
+      {{ .examples }}
+
+      Template: {{ .template }}
+      {{ .holes_desc }}

@@ -1,0 +1,23 @@
+node: pool_check
+version: v01
+parent: ""
+note: Pool architecture, critic. Is the assistant's proposed reply supported by what the commands showed?
+
+state:
+  task: "{{ .task }}"
+  steps_taken_so_far: "{{ .steps }}"
+  files_changed_so_far: "{{ .changed }}"
+  proposed_reply: "{{ .draft }}"
+
+questions:
+  supported:
+    type: noul
+    instructions: >
+      An assistant ran the commands in `steps_taken_so_far` to do `task` and
+      now proposes `proposed_reply`. Is `proposed_reply` correct and fully
+      supported by the command outputs (for a change: the change is shown as
+      made)? Answer no if it states a value, name or count that the outputs
+      do not show, or if the work is not finished.
+
+readout:
+  supported: {yes_above: 0.5, no_below: 0.5}

@@ -1,0 +1,80 @@
+# HELD OUT. Never tune templates on these: look at the aggregate only.
+id: ho-workers
+fixture: fixtures/toolkit
+prompt: How many workers does the server config use?
+check: {answer: '\b4\b', unchanged: true}
+tags: [heldout, read]
+---
+id: ho-deploy-host
+fixture: fixtures/toolkit
+prompt: Which host does deploy.sh deploy to?
+check: {answer: 'demo\.internal', unchanged: true}
+tags: [heldout, read]
+---
+id: ho-keep-days
+fixture: fixtures/toolkit
+prompt: For how many days are backups kept?
+check: {answer: '\b7\b', unchanged: true}
+tags: [heldout, read]
+---
+id: ho-latest-version
+fixture: fixtures/toolkit
+prompt: What is the latest version in the changelog?
+check: {answer: '1\.4\.0', unchanged: true}
+tags: [heldout, read]
+---
+id: ho-count-scripts
+fixture: fixtures/toolkit
+prompt: How many shell scripts are in bin?
+check: {answer: '\b2\b|\btwo\b', unchanged: true}
+tags: [heldout, read]
+---
+id: ho-dev-users
+fixture: fixtures/toolkit
+prompt: How many users have the dev role?
+check: {answer: '\b2\b|\btwo\b', unchanged: true}
+tags: [heldout, read]
+---
+id: ho-dry-run
+fixture: fixtures/toolkit
+prompt: What does deploy.sh print with --dry-run?
+check: {answer: 'would deploy', unchanged: true}
+tags: [heldout, read, run]
+---
+id: ho-config-get
+fixture: fixtures/toolkit
+prompt: Use lib/config.py to get the deploy port.
+check: {answer: '8443', unchanged: true}
+tags: [heldout, run]
+---
+id: ho-retries-5
+fixture: fixtures/toolkit
+prompt: Set deploy retries to 5 in the config.
+check:
+  changed: [config/app.ini]
+  script: rg -q '^retries = 5' config/app.ini && rg -q '^workers = 4' config/app.ini
+tags: [heldout, edit]
+---
+id: ho-keep-14
+fixture: fixtures/toolkit
+prompt: Keep backups for 14 days instead of 7.
+check:
+  changed: [bin/backup.sh]
+  script: rg -q 'KEEP_DAYS=14' bin/backup.sh
+tags: [heldout, edit]
+---
+id: ho-log-debug
+fixture: fixtures/toolkit
+prompt: Switch the log level to debug.
+check:
+  changed: [config/app.ini]
+  script: rg -q '^log_level = debug' config/app.ini
+tags: [heldout, edit]
+---
+id: ho-rename-dest
+fixture: fixtures/toolkit
+prompt: In backup.sh rename the variable DEST to TARGET everywhere.
+check:
+  changed: [bin/backup.sh]
+  script: "! rg -q 'DEST' bin/backup.sh && rg -q 'TARGET' bin/backup.sh && sh -n bin/backup.sh"
+tags: [heldout, edit, rename]

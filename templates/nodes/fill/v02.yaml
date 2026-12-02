@@ -1,0 +1,26 @@
+node: fill
+version: v02
+parent: v01
+note: >
+  v01 put meta fields (now_writing, shape) and whole step records in the
+  state, and reads copied from them ("the next shell command to run") or ran
+  across JSON. v02's state holds only copyable sources (code picks which per
+  hole via `from`); purpose and shape move into the question.
+
+state:
+  task: "{{ .src.task }}"
+  assistant_plan: "{{ .src.assistant_plan }}"
+  latest_output: "{{ .src.latest_output }}"
+  outputs: "{{ .src.outputs }}"
+  open_file: "{{ .src.open_file }}"
+  earlier_conversation: "{{ .src.earlier_conversation }}"
+  project_files: "{{ .src.project_files }}"
+
+questions:
+  $each: holes
+  $key: "{{ .it.name }}"
+  type: "{{ .it.type }}"
+  instructions: "An assistant is writing {{ .purpose }}. {{ .it.ask }} Copy the exact characters from the state."
+
+readout:
+  "*": {min_found: 0.5, min_span_prob: 0.2}

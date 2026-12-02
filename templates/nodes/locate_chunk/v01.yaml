@@ -1,0 +1,21 @@
+node: locate_chunk
+version: v01
+parent: ""
+note: >
+  Stage 1 of the chunk x line locator (exp E1: chunk8 x line 17/20 exact,
+  AUROC 1.00, vs 0/20 for reading a line number). Options are blocks of the
+  file, `lines a-b` -> the block's non-blank lines joined with ⏎.
+
+state:
+  task: "{{ .task }}"
+  file: "{{ .file_path }}"
+  assistant_plan: "{{ .thought }}"
+
+questions:
+  chunk:
+    type: choice
+    instructions: Which block of the file contains the line that must be changed to do `task`?
+    criteria: "{{ .options }}"
+
+readout:
+  chunk: {min_prob: 0.3}

@@ -1,0 +1,20 @@
+node: edit_path
+version: v01
+parent: ""
+note: Which file to edit, copied from the task or the outputs.
+
+state:
+  task: "{{ .task }}"
+  steps_taken_so_far: "{{ .steps }}"
+  assistant_plan: "{{ .thought }}"
+  project_files: "{{ .files }}"
+
+questions:
+  path:
+    type: text
+    instructions: >
+      The assistant is about to edit one file to do `task`. Which file path
+      should it edit? Copy the path exactly as written.
+
+readout:
+  path: {min_found: 0.5, min_span_prob: 0.2}

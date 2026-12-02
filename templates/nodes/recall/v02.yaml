@@ -1,0 +1,19 @@
+node: recall
+version: v02
+parent: v01
+note: >
+  v01 chose "none" even when the very same request was offered (g4). Says
+  identical counts; "none" phrased as a plain negative.
+state:
+  task: "{{ .task }}"
+  latest_output: "{{ .last.Output }}"
+questions:
+  request:
+    type: choice
+    instructions: >
+      Which earlier request is the same kind of request as `task`? The same
+      kind means the same command shape answers both, maybe with other file
+      names, words or numbers. An identical request counts.
+    criteria: "{{ .options }}"
+readout:
+  request: {min_prob: 0.35}

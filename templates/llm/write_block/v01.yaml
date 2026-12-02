@@ -1,0 +1,23 @@
+name: write_block
+version: v01
+parent: ""
+note: Write the replacement for a located block of a file.
+max_tokens: 512
+temperature: 0
+prefill: "```\n"
+stop: ["```", "<|im_end|>"]
+messages:
+  - role: system
+    content: >
+      You edit code. Given a block of lines from a file and a task, write the
+      block as it should read after the change. Keep the indentation. Write
+      only the replacement lines.
+  - role: user
+    content: |
+      Task: {{ .task }}
+      File: {{ .file.path }}
+      Lines {{ .block_first }}-{{ .block_last }}:
+      ```
+      {{ .block }}
+      ```
+      Replacement for these lines:

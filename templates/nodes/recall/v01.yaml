@@ -1,0 +1,19 @@
+node: recall
+version: v01
+parent: ""
+note: >
+  Case-based reach into the learned store: match the current request to
+  earlier requests that a learned snippet handled. d1 matches concrete
+  requests better than it applies abstract `when` criteria (g1-g3).
+state:
+  task: "{{ .task }}"
+  latest_output: "{{ .last.Output }}"
+questions:
+  request:
+    type: choice
+    instructions: >
+      Which earlier request asks for the same kind of thing as `task`, so the
+      same command shape would answer it with different names or values?
+    criteria: "{{ .options }}"
+readout:
+  request: {min_prob: 0.35}

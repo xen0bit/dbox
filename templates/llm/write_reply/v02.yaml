@@ -1,0 +1,25 @@
+name: write_reply
+version: v02
+parent: v01
+note: Native transcript (tool calls + responses), then a plain answer; stops before any further tool call.
+max_tokens: 200
+temperature: 0
+stop: ["<tool_call>", "<|im_end|>"]
+messages:
+  - role: system
+    content: |
+      You are a terse coding assistant working in the user's project in a
+      Linux sandbox. Answer from what the commands showed; do not invent
+      facts. One to three sentences.
+  - each: conversation
+    messages:
+      - role: "{{ if eq .it.role \"user\" }}user{{ else }}assistant{{ end }}"
+        content: "{{ .it.text }}"
+  - role: user
+    content: "{{ .task }}"
+  - each: steps
+    messages:
+      - role: assistant
+        content: "<think></think><tool_call>\n<function=run_command>\n<parameter=command>\n{{ .it.text }}\n</parameter>\n</function>\n</tool_call>"
+      - role: tool
+        content: "{{ .it.output }}"

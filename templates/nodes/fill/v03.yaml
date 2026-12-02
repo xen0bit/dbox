@@ -1,0 +1,23 @@
+node: fill
+version: v03
+parent: v02
+note: v02 plus `line_to_change` (the located line, for edit holes that copy from it).
+
+state:
+  task: "{{ .src.task }}"
+  line_to_change: "{{ .src.line_to_change }}"
+  assistant_plan: "{{ .src.assistant_plan }}"
+  latest_output: "{{ .src.latest_output }}"
+  outputs: "{{ .src.outputs }}"
+  open_file: "{{ .src.open_file }}"
+  earlier_conversation: "{{ .src.earlier_conversation }}"
+  project_files: "{{ .src.project_files }}"
+
+questions:
+  $each: holes
+  $key: "{{ .it.name }}"
+  type: "{{ .it.type }}"
+  instructions: "An assistant is writing {{ .purpose }}. {{ .it.ask }} Copy the exact characters from the state."
+
+readout:
+  "*": {min_found: 0.5, min_span_prob: 0.2}

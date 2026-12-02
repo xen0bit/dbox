@@ -1,0 +1,2 @@
+# one non-empty shell command line
+root ::= [^\n]+

@@ -1,0 +1,94 @@
+library: shell
+note: >
+  Shapes of shell commands. `when` is the criterion the decision model sees.
+  Holes are filled by copying spans; `quote` shell-quotes the copied value.
+  Prefer busybox and rg: python3 costs ~1.5 s to start in the emulator.
+snippets:
+  - id: list_files
+    template: "find {dir} -type f | grep -v '/\\.' | sort | head -200"
+    when: List the files in the project or in one directory.
+    holes:
+      dir: {ask: "Which directory should be listed? Answer . for the whole project.", default: ".", quote: true}
+  - id: tree
+    template: "tree -L 2 {dir}"
+    when: Show the directory structure (folders and files) of the project.
+    holes:
+      dir: {ask: "Which directory's structure should be shown?", default: ".", quote: true}
+  - id: show_file
+    template: "cat -n {path} | head -400"
+    when: Show the whole content of one file whose path is known.
+    holes:
+      path: {ask: "Which file should be shown? Give its path.", quote: true}
+  - id: show_lines
+    template: "sed -n '{first},{last}p' {path} | cat -n"
+    when: Show a range of lines of one file.
+    holes:
+      path: {ask: "Which file should be shown?", quote: true}
+      first: {ask: "Which line should the shown range start at?", type: number}
+      last: {ask: "Which line should the shown range end at?", type: number}
+  - id: search
+    template: "rg -n {pattern} {path}"
+    when: Search the code for where a word, identifier or text appears (find a definition, a usage, a string).
+    holes:
+      pattern: {ask: "What word, identifier or text should be searched for?", quote: true}
+      path: {ask: "Which directory or file should be searched? Answer . for the whole project.", default: ".", quote: true}
+  - id: search_def
+    template: "rg -n {pattern} {path}"
+    when: Find where a function, class or variable is defined.
+    hidden: true
+    holes:
+      pattern: {ask: "What is the definition pattern to search for?", quote: true}
+      path: {ask: "Which directory should be searched?", default: ".", quote: true}
+  - id: find_name
+    template: "find {dir} -name {glob} | grep -v '/\\.'"
+    when: Find files by name or extension.
+    holes:
+      glob: {ask: "What file name or pattern (like *.py) should be found?", quote: true}
+      dir: {ask: "Which directory should be searched?", default: ".", quote: true}
+  - id: count_matches
+    template: "rg -o {pattern} {path} | wc -l"
+    when: Count how many times a word or text appears in the code.
+    holes:
+      pattern: {ask: "What word or text should be counted?", quote: true}
+      path: {ask: "Which directory or file should be counted in? Answer . for the whole project.", default: ".", quote: true}
+  - id: count_files
+    template: "find {dir} -type f -name {glob} | wc -l"
+    when: Count how many files there are (optionally of one kind).
+    holes:
+      dir: {ask: "Which directory should be counted?", default: ".", quote: true}
+      glob: {ask: "Which file name pattern (like *.py) should be counted? Answer * for all files.", default: "*", quote: true}
+  - id: count_lines
+    template: "wc -l {path}"
+    when: Count the lines of a file.
+    holes:
+      path: {ask: "Which file's lines should be counted?", quote: true}
+  - id: run_tests
+    template: "python3 -m unittest discover -s {dir} -q 2>&1 | tail -30"
+    when: Run the project's Python tests.
+    holes:
+      dir: {ask: "Which directory holds the tests?", default: "tests", quote: true}
+  - id: run_python
+    template: "python3 {path} 2>&1 | tail -40"
+    when: Run a Python script or program file.
+    holes:
+      path: {ask: "Which Python file should be run?", quote: true}
+  - id: rename_all
+    template: "rg -l -w {old} . | xargs sed -i 's/\\b{old}\\b/{new}/g' && rg -n -w {new} ."
+    when: Rename an identifier everywhere in the project (all files).
+    holes:
+      old: {ask: "What is the current name to be renamed?"}
+      new: {ask: "What is the new name?"}
+  - id: replace_in_file
+    template: "sed -i 's/{old}/{new}/g' {path} && rg -n {new_q} {path}"
+    when: Replace one exact piece of text with another in one file.
+    hidden: true
+    holes:
+      old: {ask: "What exact text should be replaced?"}
+      new: {ask: "What should replace it?"}
+      new_q: {ask: "What should replace it?", quote: true}
+      path: {ask: "In which file?", quote: true}
+  - id: user_command
+    template: "{command}"
+    when: Run a command that the user or the plan already spelled out exactly.
+    holes:
+      command: {ask: "What exact command should be run?"}

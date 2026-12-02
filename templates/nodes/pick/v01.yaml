@@ -1,0 +1,21 @@
+node: pick
+version: v01
+parent: ""
+note: Choose one snippet from a library. Options come from the library's `when` text.
+
+state:
+  task: "{{ .task }}"
+  steps_taken_so_far: "{{ .steps }}"
+  assistant_plan: "{{ .thought }}"
+  now_writing: "{{ .purpose }}"
+
+questions:
+  snippet:
+    type: choice
+    instructions: >
+      The assistant is writing `now_writing` to make progress on `task`.
+      Which of these shapes fits what it should write?
+    criteria: "{{ .options }}"
+
+readout:
+  snippet: {min_prob: 0.45}

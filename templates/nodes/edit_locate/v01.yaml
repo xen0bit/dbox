@@ -1,0 +1,27 @@
+node: edit_locate
+version: v01
+parent: ""
+note: Locate the block of an open file to replace, as first and last line numbers.
+
+state:
+  task: "{{ .task }}"
+  steps_taken_so_far: "{{ .steps }}"
+  assistant_plan: "{{ .thought }}"
+  open_file: "{{ .file }}"
+
+questions:
+  first_line:
+    type: number
+    instructions: >
+      `open_file.numbered` shows the file with a line number before each `|`.
+      To do `task`, a block of lines must be replaced. What is the number of
+      the first line of that block?
+  last_line:
+    type: number
+    instructions: >
+      `open_file.numbered` shows the file with a line number before each `|`.
+      To do `task`, a block of lines must be replaced. What is the number of
+      the last line of that block?
+
+readout:
+  "*": {min_found: 0.5, min_span_prob: 0.1}

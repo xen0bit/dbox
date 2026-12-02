@@ -1,0 +1,65 @@
+# HELD OUT batch B (same project as heldout, different questions). Used to
+# measure whether snippets grown on batch A generalise within a project.
+id: ho2-timeout
+fixture: fixtures/toolkit
+prompt: What is the server timeout?
+check: {answer: '\b30\b', unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-deploy-port
+fixture: fixtures/toolkit
+prompt: Which port is used for deploys?
+check: {answer: '8443', unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-backup-dest
+fixture: fixtures/toolkit
+prompt: Where does backup.sh write backups by default?
+check: {answer: '/tmp/backups', unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-previous-version
+fixture: fixtures/toolkit
+prompt: Which version came before 1.4.0 in the changelog?
+check: {answer: '1\.3\.2', unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-count-active
+fixture: fixtures/toolkit
+prompt: How many users are active?
+check: {answer: '\b3\b|\bthree\b', unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-admin
+fixture: fixtures/toolkit
+prompt: Who is the admin user?
+check: {answer: 'ada', unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-config-host
+fixture: fixtures/toolkit
+prompt: Use lib/config.py to read the deploy host.
+check: {answer: 'demo\.internal', unchanged: true}
+tags: [heldout2, run]
+---
+id: ho2-ini-sections
+fixture: fixtures/toolkit
+prompt: Which sections does config/app.ini have?
+check: {answer_all: ['server', 'deploy'], unchanged: true}
+tags: [heldout2, read]
+---
+id: ho2-workers-8
+fixture: fixtures/toolkit
+prompt: Raise the number of server workers to 8.
+check:
+  changed: [config/app.ini]
+  script: rg -q '^workers = 8' config/app.ini && rg -q '^timeout = 30' config/app.ini
+tags: [heldout2, edit]
+---
+id: ho2-timeout-60
+fixture: fixtures/toolkit
+prompt: Change the server timeout to 60.
+check:
+  changed: [config/app.ini]
+  script: rg -q '^timeout = 60' config/app.ini
+tags: [heldout2, edit]

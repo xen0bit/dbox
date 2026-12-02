@@ -1,0 +1,130 @@
+# HELD OUT batch C (hard): a larger project, multi-hop reads, computation,
+# running the program, a real bug fix and multi-file edits. Written 2026-12-02
+# after LFM3-alone saturated batches A and B. Look at aggregates only.
+id: h3-failing-test
+fixture: fixtures/ledger
+prompt: Run the test suite. Which test fails?
+check: {answer: 'test_round_half_cent', unchanged: true}
+tags: [heldout3, run]
+---
+id: h3-fix-rounding
+fixture: fixtures/ledger
+prompt: One of the tests fails. Fix the bug in the code (do not change the tests) so that all tests pass.
+check:
+  changed: [ledger/money.py]
+  script: python3 -m unittest discover -s tests -q 2>&1 | tail -1 | grep -q '^OK' && ! grep -q 'round_cents(0.125), 0.12' tests/test_money.py
+tags: [heldout3, edit, multistep]
+---
+id: h3-groceries-total
+fixture: fixtures/ledger
+prompt: What is the total amount spent on groceries in data/entries.csv?
+check: {answer: '314[.,]77', unchanged: true}
+tags: [heldout3, compute]
+---
+id: h3-count-accounts
+fixture: fixtures/ledger
+prompt: How many distinct accounts appear in the entries data?
+check: {answer: '\b6\b|\bsix\b', unchanged: true}
+tags: [heldout3, compute]
+---
+id: h3-largest-expense
+fixture: fixtures/ledger
+prompt: What is the memo of the single largest expense in the entries?
+check: {answer: 'Montreal', unchanged: true}
+tags: [heldout3, compute]
+---
+id: h3-feb-net
+fixture: fixtures/ledger
+prompt: What is the net total of all entries in February 2026?
+check: {answer: '1,?647[.,]95', unchanged: true}
+tags: [heldout3, compute]
+---
+id: h3-page-size
+fixture: fixtures/ledger
+prompt: Which page_size does the app use when no environment variable is set?
+check: {answer: '\b25\b', not_answer: 'page_size\D{0,20}\b50\b(?!.*\b25\b)', unchanged: true}
+tags: [heldout3, multihop]
+---
+id: h3-timeout-env
+fixture: fixtures/ledger
+prompt: Which environment variable overrides the timeout setting?
+check: {answer: 'LEDGER_TIMEOUT', unchanged: true}
+tags: [heldout3, multihop]
+---
+id: h3-export-json-func
+fixture: fixtures/ledger
+prompt: When running `ledger export --json`, which function actually builds the JSON, and in which file is it defined?
+check: {answer_all: ['to_json', 'export\.py'], unchanged: true}
+tags: [heldout3, multihop]
+---
+id: h3-report-march
+fixture: fixtures/ledger
+prompt: Run the monthly report for 2026-03. What TOTAL does it print?
+check: {answer: '985[.,]00|\b985\b', unchanged: true}
+tags: [heldout3, run]
+---
+id: h3-rent-balance
+fixture: fixtures/ledger
+prompt: What does the ledger print as the balance of the rent account?
+check: {answer: '2,?875', unchanged: true}
+tags: [heldout3, run]
+---
+id: h3-version-mismatch
+fixture: fixtures/ledger
+prompt: The version in pyproject.toml and the one in the ledger package differ. What are the two versions?
+check: {answer_all: ['0\.9\.3', '0\.9\.2'], unchanged: true}
+tags: [heldout3, multihop]
+---
+id: h3-fix-version
+fixture: fixtures/ledger
+prompt: Make the package version in ledger/__init__.py match pyproject.toml.
+check:
+  changed: [ledger/__init__.py]
+  script: grep -q 'VERSION = "0.9.3"' ledger/__init__.py && grep -q 'version = "0.9.3"' pyproject.toml
+tags: [heldout3, edit]
+---
+id: h3-unused-import
+fixture: fixtures/ledger
+prompt: Which module imported in ledger/report.py is never used in that file?
+check: {answer: '\bos\b', unchanged: true}
+tags: [heldout3, multihop]
+---
+id: h3-callers-round
+fixture: fixtures/ledger
+prompt: Which files in the ledger package call round_cents (not counting where it is defined)?
+check: {answer_all: ['report(\.py)?', 'export(\.py)?'], unchanged: true}
+tags: [heldout3, search]
+---
+id: h3-chf-rate
+fixture: fixtures/ledger
+prompt: In ledger/rates.py, what is the CHF rate for 2026-03?
+check: {answer: '116[.,]1891', unchanged: true}
+tags: [heldout3, longfile]
+---
+id: h3-rename-total
+fixture: fixtures/ledger
+prompt: Rename the Store method `total` to `balance_of` everywhere it is defined or used, including the tests.
+check:
+  changed: [ledger/store.py, ledger/cli.py, tests/test_store.py]
+  script: "! grep -rn '\\.total(\\|def total' ledger tests && python3 -m unittest tests.test_store -q 2>&1 | tail -1 | grep -q '^OK'"
+tags: [heldout3, edit, multifile]
+---
+id: h3-remove-debug
+fixture: fixtures/ledger
+prompt: Remove the leftover debug print from the Store class.
+check:
+  changed: [ledger/store.py]
+  script: "! grep -n 'print(' ledger/store.py && grep -q 'self.entries.append(entry)' ledger/store.py && python3 -m unittest tests.test_store -q 2>&1 | tail -1 | grep -q '^OK'"
+tags: [heldout3, edit]
+---
+id: h3-top-n
+fixture: fixtures/ledger
+prompt: At most how many accounts does the monthly summary report show?
+check: {answer: '\b3\b|\bthree\b', unchanged: true}
+tags: [heldout3, read]
+---
+id: h3-backup-default
+fixture: fixtures/ledger
+prompt: If LEDGER_BACKUP_DIR is not set, where does the backup script put its copies?
+check: {answer: '/var/backups/ledger', unchanged: true}
+tags: [heldout3, read]

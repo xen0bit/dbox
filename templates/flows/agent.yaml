@@ -1,0 +1,57 @@
+flow: agent
+note: >
+  The melded loop. Each step the router (decision) picks an action; the
+  action's text is composed from a snippet library: pick a snippet (choice),
+  fill its holes by copying spans (text reads), verify (noul). The LLM is
+  called only when a threshold below says the decision model is unsure.
+
+router: router
+
+# Sources a hole may copy from unless the snippet's hole says `from:`.
+fill_sources: [task, latest_output, outputs, earlier_conversation]
+
+actions:
+  run_command:
+    does: command
+    library: shell
+    pick: pick
+    recall: recall
+    fill: fill
+    verify: verify
+    think: propose       # LLM proposes a command (native tool call); decision copies from it, else verifies it
+  edit_file:
+    does: edit
+    library: edit
+    pick: pick
+    recall: recall
+    fill: fill
+    locate: locate_line   # locate_chunk first when the file is long; locate_end for blocks
+    think: propose
+    write: write_block
+  reply:
+    does: reply
+    library: reply
+    pick: pick
+    fill: fill
+    write: write_reply
+
+handoff:
+  alt_tries: 2           # next-best snippets tried when the pick cannot be filled
+  alt_min_prob: 0.08
+  recall_min_prob: 0.5
+  pick_min_prob: 0.45     # snippet choice below this -> think, then re-pick
+  hole_min_found: 0.5     # hole read "found" below this -> default, else handoff
+  hole_min_span_prob: 0.2 # hole read span_prob below this counts as weak
+  locate_min_prob: 0.5    # exp E1: wrong locates averaged 0.37, right ones 0.86
+  verify_yes: 0.5         # verify P(yes) at or above this accepts the text
+  propose_min_logprob: -1.0  # LLM proposals with lower mean token log-prob count as unsure
+  disabled: false         # true = decision-only (no LLM at all)
+  max_per_turn: 6
+
+limits:
+  steps: 10
+  output_lines: 60        # last N lines of a command's output kept in the state
+  output_chars: 6000
+  history_turns: 6
+  command_seconds: 30
+  file_lines: 400

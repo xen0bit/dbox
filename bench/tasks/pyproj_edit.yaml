@@ -1,0 +1,57 @@
+# Edits to bench/fixtures/pyproj, checked by scripts in the sandbox's /work.
+id: fix-count-items
+fixture: fixtures/pyproj
+prompt: Fix the off-by-one bug in count_items in src/inventory/store.py.
+check:
+  changed: [src/inventory/store.py]
+  script: cd tests && python3 -m unittest -q 2>&1 | tail -3 | grep -q '^OK'
+tags: [train, edit, fix]
+---
+id: change-max-items
+fixture: fixtures/pyproj
+prompt: Change MAX_ITEMS to 500.
+check:
+  changed: [src/inventory/store.py]
+  script: rg -q 'MAX_ITEMS = 500' src/inventory/store.py
+tags: [train, edit, constant]
+---
+id: rename-parse-line
+fixture: fixtures/pyproj
+prompt: Rename parse_line to parse_row everywhere.
+check:
+  script: "! rg -q parse_line . && rg -q 'def parse_row' src/inventory/parser.py && cd tests && python3 -m unittest test_store.StoreTest.test_total_value 2>&1 | tail -1 | grep -q OK"
+tags: [train, edit, rename]
+---
+id: rename-format-report
+fixture: fixtures/pyproj
+prompt: Rename the function format_report to render_report.
+check:
+  changed: [src/inventory/report.py]
+  script: "! rg -q format_report . && rg -q 'def render_report' src/inventory/report.py"
+tags: [train, edit, rename]
+---
+id: low-stock-default-3
+fixture: fixtures/pyproj
+prompt: In store.py, change the default threshold of low_stock from 5 to 3.
+check:
+  changed: [src/inventory/store.py]
+  script: rg -q 'def low_stock\(self, threshold=3\)' src/inventory/store.py
+tags: [train, edit, constant]
+---
+id: two-turn-fix
+fixture: fixtures/pyproj
+prompts:
+  - Where is count_items defined?
+  - Fix the off-by-one bug in it.
+check:
+  changed: [src/inventory/store.py]
+  script: cd tests && python3 -m unittest -q 2>&1 | tail -3 | grep -q '^OK'
+tags: [train, edit, multiturn]
+---
+id: error-message-parse
+fixture: fixtures/pyproj
+prompt: In parser.py, change the error message "bad record" to "invalid record".
+check:
+  changed: [src/inventory/parser.py]
+  script: rg -q 'invalid record' src/inventory/parser.py && ! rg -q 'bad record' src/inventory/parser.py
+tags: [train, edit, string]

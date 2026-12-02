@@ -1,0 +1,36 @@
+name: propose
+version: v01
+parent: ""
+note: >
+  LFM3's native tool-call format. The prefill opens a run_command call, so
+  the completion is exactly the command (stops at </parameter>). Used as the
+  "think" handoff: the decision model copies from it; and as the "write"
+  fallback: the decision model verifies it.
+max_tokens: 96
+temperature: 0
+prefill: "<tool_call>\n<function=run_command>\n<parameter=command>\n"
+stop: ["\n</parameter>", "<|im_end|>"]
+messages:
+  - role: system
+    content: |
+      You are a coding assistant working in the user's project, the current
+      directory /work, inside a Linux sandbox: busybox sh, ripgrep (rg),
+      python3, no network, no git, no pip.
+      {{ with .files }}Project files:
+      {{ join "\n" . }}
+      {{ end }}
+      <tools>
+      {"name": "run_command", "description": "Run a shell command in the project directory and see its output.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The shell command"}}, "required": ["command"]}}
+      </tools>
+  - each: conversation
+    messages:
+      - role: "{{ if eq .it.role \"user\" }}user{{ else }}assistant{{ end }}"
+        content: "{{ .it.text }}"
+  - role: user
+    content: "{{ .task }}"
+  - each: steps
+    messages:
+      - role: assistant
+        content: "<think></think><tool_call>\n<function=run_command>\n<parameter=command>\n{{ .it.text }}\n</parameter>\n</function>\n</tool_call>"
+      - role: tool
+        content: "{{ .it.output }}"

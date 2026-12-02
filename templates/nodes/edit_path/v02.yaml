@@ -1,0 +1,21 @@
+node: edit_path
+version: v02
+parent: v01
+note: Sources only, as fill v02.
+
+state:
+  task: "{{ .src.task }}"
+  assistant_plan: "{{ .src.assistant_plan }}"
+  outputs: "{{ .src.outputs }}"
+  earlier_conversation: "{{ .src.earlier_conversation }}"
+  project_files: "{{ .src.project_files }}"
+
+questions:
+  path:
+    type: text
+    instructions: >
+      An assistant is about to edit one file of the project to do `task`.
+      Which file path should it edit? Copy the path exactly as written.
+
+readout:
+  path: {min_found: 0.5, min_span_prob: 0.2}

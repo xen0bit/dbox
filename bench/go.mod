@@ -1,0 +1,3 @@
+module dbox-bench
+
+// bench/ is data (fixtures may contain source files); a nested module keeps it out of ./...

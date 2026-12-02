@@ -1,0 +1,98 @@
+# Exp E2 oracle: what Claude (claude-opus-5-5, acting as the stand-in LLM in
+# this session) would write for each held-out task. Written once, before any
+# oracle run, from the request and the project layout; never edited after
+# seeing results. Caveat: written with knowledge of the fixture (Claude wrote
+# it), standing in for a strong LLM that would read the files first.
+# No replies: the decision model still has to answer from command output.
+id: ho-workers
+prompt: How many workers does the server config use?
+commands: ["rg -n workers config/app.ini"]
+---
+id: ho-deploy-host
+prompt: Which host does deploy.sh deploy to?
+commands: ["cat bin/deploy.sh", "python3 lib/config.py get deploy host"]
+---
+id: ho-keep-days
+prompt: For how many days are backups kept?
+commands: ["rg -n KEEP_DAYS bin/backup.sh"]
+---
+id: ho-latest-version
+prompt: What is the latest version in the changelog?
+commands: ["rg -n '^## ' CHANGELOG.md"]
+---
+id: ho-count-scripts
+prompt: How many shell scripts are in bin?
+commands: ["ls bin/*.sh | wc -l"]
+---
+id: ho-dev-users
+prompt: How many users have the dev role?
+commands: ["grep -c '\"role\": \"dev\"' data/users.json"]
+---
+id: ho-dry-run
+prompt: What does deploy.sh print with --dry-run?
+commands: ["sh bin/deploy.sh --dry-run"]
+---
+id: ho-config-get
+prompt: Use lib/config.py to get the deploy port.
+commands: ["python3 lib/config.py get deploy port"]
+---
+id: ho-retries-5
+prompt: Set deploy retries to 5 in the config.
+commands: ["rg -n retries config/app.ini"]
+block: "retries = 5"
+---
+id: ho-keep-14
+prompt: Keep backups for 14 days instead of 7.
+commands: ["rg -n KEEP_DAYS bin/backup.sh"]
+block: "KEEP_DAYS=14"
+---
+id: ho-log-debug
+prompt: Switch the log level to debug.
+commands: ["rg -n log_level config/app.ini"]
+block: "log_level = debug"
+---
+id: ho-rename-dest
+prompt: In backup.sh rename the variable DEST to TARGET everywhere.
+commands: ["sed -i 's/DEST/TARGET/g' bin/backup.sh", "rg -n TARGET bin/backup.sh"]
+---
+id: ho2-timeout
+prompt: What is the server timeout?
+commands: ["rg -n timeout config/app.ini"]
+---
+id: ho2-deploy-port
+prompt: Which port is used for deploys?
+commands: ["rg -n port config/app.ini"]
+---
+id: ho2-backup-dest
+prompt: Where does backup.sh write backups by default?
+commands: ["rg -n DEST bin/backup.sh"]
+---
+id: ho2-previous-version
+prompt: Which version came before 1.4.0 in the changelog?
+commands: ["rg -n '^## ' CHANGELOG.md"]
+---
+id: ho2-count-active
+prompt: How many users are active?
+commands: ["grep -c '\"active\": true' data/users.json"]
+---
+id: ho2-admin
+prompt: Who is the admin user?
+commands: ["rg -n admin data/users.json"]
+---
+id: ho2-config-host
+prompt: Use lib/config.py to read the deploy host.
+commands: ["python3 lib/config.py get deploy host"]
+---
+id: ho2-ini-sections
+prompt: Which sections does config/app.ini have?
+commands: ["rg -n '^\\[' config/app.ini"]
+---
+id: ho2-workers-8
+prompt: Raise the number of server workers to 8.
+commands: ["rg -n workers config/app.ini"]
+block: "workers = 8"
+---
+id: ho2-timeout-60
+prompt: Change the server timeout to 60.
+commands: ["rg -n timeout config/app.ini"]
+block: "timeout = 60"

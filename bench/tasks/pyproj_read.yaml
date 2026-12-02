@@ -1,0 +1,84 @@
+# Read-only questions about bench/fixtures/pyproj. Each must leave files unchanged.
+id: count-todo
+fixture: fixtures/pyproj
+prompt: How many TODO comments are in src?
+check: {answer: '\b4\b', unchanged: true}
+tags: [train, read, count]
+---
+id: where-parse-line
+fixture: fixtures/pyproj
+prompt: Where is parse_line defined?
+check: {answer: 'parser\.py', unchanged: true}
+tags: [train, read, locate]
+---
+id: which-file-store
+fixture: fixtures/pyproj
+prompt: Which file defines the Store class?
+check: {answer: 'store\.py', unchanged: true}
+tags: [train, read, locate]
+---
+id: max-items-value
+fixture: fixtures/pyproj
+prompt: What is the value of MAX_ITEMS?
+check: {answer: '\b100\b', unchanged: true}
+tags: [train, read, lookup]
+---
+id: list-modules
+fixture: fixtures/pyproj
+prompt: What Python files are in src/inventory?
+check: {answer_all: ['parser', 'store', 'report'], unchanged: true}
+tags: [train, read, list]
+---
+id: count-py-files
+fixture: fixtures/pyproj
+prompt: How many Python files are in the project?
+check: {answer: '\b5\b', unchanged: true}
+tags: [train, read, count]
+---
+id: data-rows
+fixture: fixtures/pyproj
+prompt: How many lines does data.csv have?
+check: {answer: '\b3\b', unchanged: true}
+tags: [train, read, count]
+---
+id: failing-test
+fixture: fixtures/pyproj
+prompt: Run the tests and tell me which test fails.
+check: {answer: 'count_items', unchanged: true}
+tags: [train, read, run]
+---
+id: readme-title
+fixture: fixtures/pyproj
+prompt: What is the title of README.md?
+check: {answer: 'inventory', unchanged: true}
+tags: [train, read, lookup]
+---
+id: caller-of-parse-line
+fixture: fixtures/pyproj
+prompt: Which function in parser.py calls parse_line?
+check: {answer: 'parse_file', unchanged: true}
+tags: [train, read, lookup]
+---
+id: low-stock-threshold
+fixture: fixtures/pyproj
+prompt: What is the default threshold of low_stock?
+check: {answer: '\b5\b', unchanged: true}
+tags: [train, read, lookup]
+---
+id: cherry-qty
+fixture: fixtures/pyproj
+prompt: What quantity of cherry is in data.csv?
+check: {answer: '\b120\b', unchanged: true}
+tags: [train, read, lookup]
+---
+id: count-defs-parser
+fixture: fixtures/pyproj
+prompt: How many functions are defined in src/inventory/parser.py?
+check: {answer: '\b2\b|\btwo\b', unchanged: true}
+tags: [train, read, count]
+---
+id: report-imports
+fixture: fixtures/pyproj
+prompt: What does report.py import?
+check: {answer: 'Store', unchanged: true}
+tags: [train, read, lookup]

@@ -1,0 +1,24 @@
+# Locate microbench (experiment E1): find the line a task must change.
+# gold is a substring that occurs on exactly one line of the file.
+cases:
+  - {file: fixtures/pyproj/src/inventory/store.py, task: "Change MAX_ITEMS to 500.", gold: "MAX_ITEMS = 100"}
+  - {file: fixtures/pyproj/src/inventory/store.py, task: "Fix the off-by-one bug in count_items.", gold: "range(len(self.items) - 1)"}
+  - {file: fixtures/pyproj/src/inventory/store.py, task: "Change the default threshold of low_stock from 5 to 3.", gold: "def low_stock"}
+  - {file: fixtures/pyproj/src/inventory/store.py, task: "Make add raise ValueError instead of RuntimeError when the store is full.", gold: "raise RuntimeError"}
+  - {file: fixtures/pyproj/src/inventory/store.py, task: "total_value should return the total rounded to 2 decimals.", gold: "return total"}
+  - {file: fixtures/pyproj/src/inventory/store.py, task: "low_stock should use <= instead of < when comparing the quantity.", gold: "< threshold]"}
+  - {file: fixtures/pyproj/src/inventory/parser.py, task: "Change the error message \"bad record\" to \"invalid record\".", gold: "bad record"}
+  - {file: fixtures/pyproj/src/inventory/parser.py, task: "parse_file should skip lines starting with #.", gold: "parse_line(l) for l in f"}
+  - {file: fixtures/pyproj/src/inventory/parser.py, task: "Records should have 5 fields instead of 4.", gold: "len(parts) != 4"}
+  - {file: fixtures/pyproj/src/inventory/parser.py, task: "Split the records on semicolons instead of commas.", gold: "line.split(\",\")"}
+  - {file: fixtures/pyproj/src/inventory/report.py, task: "Make the name column 30 characters wide instead of 20.", gold: "{i['name']:<20}"}
+  - {file: fixtures/pyproj/src/inventory/report.py, task: "Print the total value with 3 decimals.", gold: "total value:"}
+  - {file: fixtures/pyproj/tests/test_store.py, task: "Change the banana quantity in the test setup to 12.", gold: "banana"}
+  - {file: fixtures/pyproj/tests/test_store.py, task: "test_low_stock should expect [\"A1\", \"B2\"].", gold: "self.assertEqual(self.s.low_stock()"}
+  # longer files (dbox's own sources, copied in as fixtures)
+  - {file: fixtures/long/diff.go, task: "Show 5 lines of context in hunks instead of 3.", gold: "const ctx = 3"}
+  - {file: fixtures/long/diff.go, task: "Raise the size bound where the LCS diff gives up from 4,000,000 to 9,000,000 cells.", gold: "4_000_000"}
+  - {file: fixtures/long/workspace.go, task: "Change the default largest tree copied into /work from 40 MiB to 80 MiB.", gold: "max = 40 << 20"}
+  - {file: fixtures/long/workspace.go, task: "Make the default command timeout 60 seconds instead of 30.", gold: "o.Timeout = 30 * time.Second"}
+  - {file: fixtures/long/workspace.go, task: "Add node_modules2 to the directory names excluded by default.", gold: "var DefaultExclude"}
+  - {file: fixtures/long/workspace.go, task: "Use the environment variable DBOX_WASM_PATH instead of DBOX_WASM.", gold: "os.Getenv(\"DBOX_WASM\")"}

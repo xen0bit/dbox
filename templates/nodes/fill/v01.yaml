@@ -1,0 +1,22 @@
+node: fill
+version: v01
+parent: ""
+note: Fill a snippet's holes by copying spans out of the state, all holes in one pass.
+
+state:
+  task: "{{ .task }}"
+  earlier_conversation: "{{ .conversation }}"
+  steps_taken_so_far: "{{ .steps }}"
+  assistant_plan: "{{ .thought }}"
+  open_file: "{{ .file }}"
+  now_writing: "{{ .purpose }}"
+  shape: "{{ .snippet }}"
+
+questions:
+  $each: holes
+  $key: "{{ .it.name }}"
+  type: "{{ .it.type }}"
+  instructions: "The assistant is writing `now_writing` in the shape `shape`. {{ .it.ask }} Copy it exactly as it is written in the state."
+
+readout:
+  "*": {min_found: 0.5, min_span_prob: 0.2}
