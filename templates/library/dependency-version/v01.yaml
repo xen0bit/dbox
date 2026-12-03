@@ -1,0 +1,22 @@
+procedure: dependency-version
+version: v01
+author: seed
+note: 'Seed example. Which version of a dependency does the project pin? Requests name packages loosely ("the postgres driver"), so the procedure lists every pin and the decision model chooses one line: select, do not copy.'
+examples:
+- 'What version of requests do we pin?'
+- 'Which version of the postgres driver is the project on?'
+- 'What is the pinned version of the YAML library?'
+entry:
+- noul: 'Does the request ask which version of a dependency the project uses?'
+  yes: 'the request asks for the version of a library or package the project depends on'
+  no: 'the request asks to upgrade or add a dependency, or asks about the project''s own version'
+nodes:
+- id: pins
+  run: |-
+    rg -n --no-heading -g 'requirements*.txt' -g pyproject.toml -g package.json '[=~^<>]=?\s*"?[0-9]+\.[0-9]' .
+- id: pin
+  choice: 'Which line pins the dependency the user asks about?'
+  present: 'Does one of `options` pin the dependency the user asks about?'
+  options:
+    lines_of: pins
+- reply: 'The project pins {pin|line} ({pin|path}, line {pin|lineno}).'

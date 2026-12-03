@@ -1,0 +1,106 @@
+# RETURN VISIT on the tasker fixture (tag tret): new wordings and values of the
+# tfam families, plus two kinds of request tfam never asked. Run after tfam,
+# starting from the library tfam left. Written 2026-12-02 before any tuning on it.
+id: r-cfg-1
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: What timeout does the prod runner use?
+check: {answer: '15 ?m', unchanged: true}
+tags: [tret]
+---
+id: r-cfg-2
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: How many workers run in dev?
+check: {answer: '\b2\b|\btwo\b', not_answer: '\b8\b', unchanged: true}
+tags: [tret]
+---
+id: r-cfg-3
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: What's the retry attempts setting in dev?
+check: {answer: '\b3\b|\bthree\b', not_answer: '\b6\b', unchanged: true}
+tags: [tret]
+---
+id: r-log-1
+family: run-log
+fixture: fixtures/tasker
+prompt: When did compact-db last fail?
+check: {answer: '2026-11-17.{0,6}23:21', unchanged: true}
+tags: [tret]
+---
+id: r-log-2
+family: run-log
+fixture: fixtures/tasker
+prompt: When did backup-db last succeed?
+check: {answer: '2026-11-17.{0,6}21:12', unchanged: true}
+tags: [tret]
+---
+id: r-log-3
+family: run-log
+fixture: fixtures/tasker
+prompt: When was the last run of mail-queue, whatever its result?
+check: {answer: '2026-11-18.{0,6}01:00', unchanged: true}
+tags: [tret]
+---
+id: r-set-1
+family: toml-change
+fixture: fixtures/tasker
+prompt: Change dev's base delay to 8.
+check:
+  changed: [config/dev.toml]
+  script: python3 -c "import tomllib as t;d=t.load(open('config/dev.toml','rb'));p=t.load(open('config/prod.toml','rb'));assert d['retry']['base_delay']==8 and d['retry']['attempts']==3 and d['runner']['timeout']=='90s' and p['retry']['base_delay']==20"
+tags: [tret]
+---
+id: r-set-2
+family: toml-change
+fixture: fixtures/tasker
+prompt: Set the prod retry attempts to 9.
+check:
+  changed: [config/prod.toml]
+  script: python3 -c "import tomllib as t;p=t.load(open('config/prod.toml','rb'));d=t.load(open('config/dev.toml','rb'));assert p['retry']['attempts']==9 and p['retry']['base_delay']==20 and d['retry']['attempts']==3"
+tags: [tret]
+---
+id: r-set-3
+family: toml-change
+fixture: fixtures/tasker
+prompt: Make the dev runner timeout 120s.
+check:
+  changed: [config/dev.toml]
+  script: python3 -c "import tomllib as t;d=t.load(open('config/dev.toml','rb'));p=t.load(open('config/prod.toml','rb'));assert d['runner']['timeout']=='120s' and d['runner']['workers']==2 and p['runner']['timeout']=='15m'"
+tags: [tret]
+---
+id: r-job-1
+family: job-lookup
+fixture: fixtures/tasker
+prompt: What priority does backup-db have?
+check: {answer: '\b5\b|\bfive\b', unchanged: true}
+tags: [tret]
+---
+id: r-job-2
+family: job-lookup
+fixture: fixtures/tasker
+prompt: How often does export-metrics run?
+check: {answer: '5 ?m|five minutes', unchanged: true}
+tags: [tret]
+---
+id: r-job-3
+family: job-lookup
+fixture: fixtures/tasker
+prompt: What tags does sync-users have?
+check: {answer_all: ['\bdb\b', 'billing'], unchanged: true}
+tags: [tret]
+---
+id: r-new-1
+family: new-kind
+fixture: fixtures/tasker
+prompt: How many jobs are defined in data/jobs.json?
+check: {answer: '\b25\b', unchanged: true}
+tags: [tret]
+---
+id: r-new-2
+family: new-kind
+fixture: fixtures/tasker
+prompt: Which jobs have priority 1?
+check: {answer_all: ['check-certs', 'warm-thumbnails', 'compact-db', 'mail-queue', 'health-scan'], unchanged: true}
+tags: [tret]

@@ -1,0 +1,103 @@
+# RETURN VISIT on the webapp fixture (tag fret): new wordings and values of the
+# fam families, plus two kinds of request fam never asked. Run after fam,
+# starting from the library fam left. Written 2026-12-02 before any tuning on it.
+id: g-cfg-1
+family: config-lookup
+fixture: fixtures/webapp
+prompt: How many server workers does staging run?
+check: {answer: '\b4\b|\bfour\b', unchanged: true}
+tags: [fret]
+---
+id: g-cfg-2
+family: config-lookup
+fixture: fixtures/webapp
+prompt: Which host does the prod database use?
+check: {answer: 'db\.prod\.internal', unchanged: true}
+tags: [fret]
+---
+id: g-cfg-3
+family: config-lookup
+fixture: fixtures/webapp
+prompt: What is the database pool size in dev?
+check: {answer: '\b5\b|\bfive\b', not_answer: '\b(20|50)\b', unchanged: true}
+tags: [fret]
+---
+id: g-log-1
+family: deploy-log
+fixture: fixtures/webapp
+prompt: When was the last deploy of api to staging, whatever its status?
+check: {answer: '2026-11-25.{0,6}00:33', unchanged: true}
+tags: [fret]
+---
+id: g-log-2
+family: deploy-log
+fixture: fixtures/webapp
+prompt: When did mailer last deploy to prod successfully?
+check: {answer: '2026-11-26.{0,6}23:28', unchanged: true}
+tags: [fret]
+---
+id: g-log-3
+family: deploy-log
+fixture: fixtures/webapp
+prompt: Which version of search was last deployed to prod?
+check: {answer: '3\.5\.6', unchanged: true}
+tags: [fret]
+---
+id: g-set-1
+family: config-change
+fixture: fixtures/webapp
+prompt: Set prod's server timeout to 90 seconds.
+check:
+  changed: [config/prod.ini]
+  script: "python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/prod.ini'); s=c.ConfigParser(); s.read('config/staging.ini'); assert p['server']['timeout_s']=='90' and p['server']['port']=='443' and s['server']['timeout_s']=='45'\""
+tags: [fret]
+---
+id: g-set-2
+family: config-change
+fixture: fixtures/webapp
+prompt: Change the dev cache backend to redis.
+check:
+  changed: [config/dev.ini]
+  script: "python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/dev.ini'); t=c.ConfigParser(); t.read('config/test.ini'); assert p['cache']['backend']=='redis' and p['cache']['ttl_s']=='60' and t['cache']['backend']=='memory'\""
+tags: [fret]
+---
+id: g-set-3
+family: config-change
+fixture: fixtures/webapp
+prompt: Set the staging database pool size to 30.
+check:
+  changed: [config/staging.ini]
+  script: "python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/staging.ini'); assert p['database']['pool_size']=='30' and p['database']['retries']=='3' and p['cache']['ttl_s']=='300'\""
+tags: [fret]
+---
+id: g-ver-1
+family: version-bump
+fixture: fixtures/webapp
+prompt: Bump the version to 2.4.2.
+check:
+  changed: [app/__init__.py, pyproject.toml]
+  script: "grep -q '__version__ = \"2.4.2\"' app/__init__.py && grep -q '^version = \"2.4.2\"' pyproject.toml"
+tags: [fret]
+---
+id: g-ver-2
+family: version-bump
+fixture: fixtures/webapp
+prompt: Release version 3.1.0.
+check:
+  changed: [app/__init__.py, pyproject.toml]
+  script: "grep -q '__version__ = \"3.1.0\"' app/__init__.py && grep -q '^version = \"3.1.0\"' pyproject.toml"
+tags: [fret]
+---
+id: g-new-1
+family: new-kind
+fixture: fixtures/webapp
+prompt: Which Python version does the project require?
+check: {answer: '3\.10', unchanged: true}
+tags: [fret]
+---
+id: g-new-2
+family: new-kind
+fixture: fixtures/webapp
+prompt: How many deploys to prod are in the deploy log?
+check: {answer: '\b77\b', unchanged: true}
+tags: [fret]

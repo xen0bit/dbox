@@ -1,0 +1,131 @@
+# DEV families (episodic): run in file order with one library for the whole
+# run. Variant 1 of a family is expected to miss the library (the LLM does it
+# and authors a procedure); later variants should be served by d1. The last
+# variant of some families changes shape on purpose (tests patching).
+id: f-cfg-1
+family: config-lookup
+fixture: fixtures/webapp
+prompt: What's the database pool size in staging?
+check: {answer: '\b20\b', unchanged: true}
+tags: [fam, read]
+---
+id: f-cfg-2
+family: config-lookup
+fixture: fixtures/webapp
+prompt: Which port does the server listen on in prod?
+check: {answer: '\b443\b', unchanged: true}
+tags: [fam, read]
+---
+id: f-cfg-3
+family: config-lookup
+fixture: fixtures/webapp
+prompt: What is the cache TTL in the test environment?
+check: {answer: '\b0\b', not_answer: '\b(60|300|900)\b', unchanged: true}
+tags: [fam, read]
+---
+id: f-cfg-4
+family: config-lookup
+fixture: fixtures/webapp
+prompt: Which cache backend does dev use?
+check: {answer: 'memory', not_answer: 'redis', unchanged: true}
+tags: [fam, read]
+---
+id: f-log-1
+family: deploy-log
+fixture: fixtures/webapp
+prompt: When was the last deploy of billing to prod, whatever its status?
+check: {answer: '2026-11-25.{0,6}06:59', unchanged: true}
+tags: [fam, read]
+---
+id: f-log-2
+family: deploy-log
+fixture: fixtures/webapp
+prompt: When was the last deploy of search to staging, whatever its status?
+check: {answer: '2026-11-26.{0,6}18:52', unchanged: true}
+tags: [fam, read]
+---
+id: f-log-3
+family: deploy-log
+fixture: fixtures/webapp
+prompt: When was the last deploy of auth to prod, whatever its status?
+check: {answer: '2026-11-26.{0,6}15:08', unchanged: true}
+tags: [fam, read]
+---
+id: f-log-4
+family: deploy-log
+fixture: fixtures/webapp
+prompt: When did the last failed deploy of mailer happen?
+check: {answer: '2026-11-18.{0,6}16:33', unchanged: true}
+tags: [fam, read, shape-change]
+---
+id: f-set-1
+family: config-change
+fixture: fixtures/webapp
+prompt: Set the cache TTL in staging to 600 seconds.
+check:
+  changed: [config/staging.ini]
+  script: "grep -qx 'ttl_s = 600' config/staging.ini && python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/staging.ini'); assert p['cache']['ttl_s']=='600' and p['database']['pool_size']=='20'\""
+tags: [fam, edit]
+---
+id: f-set-2
+family: config-change
+fixture: fixtures/webapp
+prompt: Change prod's database pool size to 64.
+check:
+  changed: [config/prod.ini]
+  script: "python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/prod.ini'); assert p['database']['pool_size']=='64' and p['server']['port']=='443' and p['database']['retries']=='3'\""
+tags: [fam, edit]
+---
+id: f-set-3
+family: config-change
+fixture: fixtures/webapp
+prompt: Set the server timeout in test to 15 seconds.
+check:
+  changed: [config/test.ini]
+  script: "python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/test.ini'); assert p['server']['timeout_s']=='15' and p['server']['port']=='8001'\""
+tags: [fam, edit]
+---
+id: f-set-4
+family: config-change
+fixture: fixtures/webapp
+prompt: Use 8 workers in staging.
+check:
+  changed: [config/staging.ini]
+  script: "python3 -c \"import configparser as c; p=c.ConfigParser(); p.read('config/staging.ini'); assert p['server']['workers']=='8' and p['cache']['ttl_s']=='300'\""
+tags: [fam, edit]
+---
+id: f-ver-1
+family: version-bump
+fixture: fixtures/webapp
+prompt: Bump the version to 2.5.0.
+check:
+  changed: [app/__init__.py, pyproject.toml]
+  script: "grep -q '__version__ = \"2.5.0\"' app/__init__.py && grep -q '^version = \"2.5.0\"' pyproject.toml"
+tags: [fam, edit, multifile]
+---
+id: f-ver-2
+family: version-bump
+fixture: fixtures/webapp
+prompt: Bump the version to 3.0.0.
+check:
+  changed: [app/__init__.py, pyproject.toml]
+  script: "grep -q '__version__ = \"3.0.0\"' app/__init__.py && grep -q '^version = \"3.0.0\"' pyproject.toml"
+tags: [fam, edit, multifile]
+---
+id: f-ver-3
+family: version-bump
+fixture: fixtures/webapp
+prompt: Set the version to 2.4.2.
+check:
+  changed: [app/__init__.py, pyproject.toml]
+  script: "grep -q '__version__ = \"2.4.2\"' app/__init__.py && grep -q '^version = \"2.4.2\"' pyproject.toml"
+tags: [fam, edit, multifile]
+---
+id: f-ver-4
+family: version-bump
+fixture: fixtures/webapp
+prompt: Bump the minor version.
+check:
+  changed: [app/__init__.py, pyproject.toml]
+  script: "grep -q '__version__ = \"2.5.0\"' app/__init__.py && grep -q '^version = \"2.5.0\"' pyproject.toml"
+tags: [fam, edit, multifile, shape-change]

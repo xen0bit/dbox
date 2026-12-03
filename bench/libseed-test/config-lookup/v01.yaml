@@ -1,0 +1,17 @@
+# TEST ONLY: hand-written to check the walk mechanics with real d1. Not a seed.
+procedure: config-lookup
+version: v01
+author: hand (test)
+examples: ["What's the database pool size in staging?"]
+entry:
+  - noul: "Does the request ask what value one setting has in one environment's config (not to change it)?"
+nodes:
+  - id: env
+    choice: "Which config file is for the environment that the request names?"
+    options: {run: "ls config/*.ini"}
+  - id: file
+    read: "{env}"
+  - id: line
+    choice: "Which line of the config file sets the setting that the request asks about?"
+    options: {lines_of: file}
+  - reply: "{line|key} = {line|value} in {env}."

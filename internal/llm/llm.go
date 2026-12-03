@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -90,6 +91,9 @@ type Client struct {
 	// chat template (POST /apply-template), for models that are not
 	// ChatML-native (e.g. Gemma). Stops are then the model's own.
 	ServerTemplate bool
+	// Think turns on the model's reasoning for Chat at this effort
+	// ("medium", "xhigh", ...): thinking-mode sampling and a larger token cap.
+	Think string
 }
 
 // reformat turns a ChatML prompt into the served model's template.
@@ -204,7 +208,7 @@ type ServerConfig struct {
 	Bin     string // llama-server; empty: FindServer()
 	Model   string // GGUF path; empty: FindModel()
 	Port    int    // 0: a free port
-	Ctx     int    // context length; default 16384
+	Ctx     int    // context length; 0: 16384; -1: the model's full trained context (llama-server fits layers to free memory, maybe on the CPU)
 	GPU     int    // layers on GPU; default 99
 	Extra   []string
 	LogPath string // server output; default discarded
@@ -235,19 +239,27 @@ func FindServer() (string, error) {
 	return "", errors.New("llama-server not found: set DBOX_LLAMA_SERVER or put it on PATH")
 }
 
-// FindModel locates the LFM3-1.7B GGUF: $DBOX_LLM_MODEL, ~/.cache/dbox/models, ~/Projects/wsp/models.
+// FindModel locates the LLM's GGUF: $DBOX_LLM_MODEL, else Ternary Bonsai 2
+// 27B in ./models, next to the binary or in ~/.cache/dbox/models, else the
+// older LFM3-1.7B.
 func FindModel() (string, error) {
 	if p := os.Getenv("DBOX_LLM_MODEL"); p != "" {
 		return p, nil
 	}
 	home, _ := os.UserHomeDir()
-	for _, dir := range []string{filepath.Join(home, ".cache", "dbox", "models"), filepath.Join(home, "Projects", "wsp", "models")} {
-		m, _ := filepath.Glob(filepath.Join(dir, "LFM3-1.7B*.gguf"))
-		if len(m) > 0 {
-			return m[0], nil
+	dirs := []string{"models", filepath.Join(home, ".cache", "dbox", "models")}
+	if exe, err := os.Executable(); err == nil {
+		dirs = append(dirs, filepath.Join(filepath.Dir(exe), "..", "models"))
+	}
+	dirs = append(dirs, filepath.Join(home, "Projects", "wsp", "models"))
+	for _, pat := range []string{"Ternary-Bonsai-2-27B*.gguf", "LFM3-1.7B*.gguf"} {
+		for _, dir := range dirs {
+			if m, _ := filepath.Glob(filepath.Join(dir, pat)); len(m) > 0 {
+				return filepath.Abs(m[0])
+			}
 		}
 	}
-	return "", errors.New("LFM3-1.7B GGUF not found: set DBOX_LLM_MODEL")
+	return "", errors.New("no LLM GGUF found (Ternary-Bonsai-2-27B or LFM3-1.7B in ./models or ~/.cache/dbox/models): set DBOX_LLM_MODEL")
 }
 
 // Start launches llama-server and waits until it is healthy.
@@ -271,16 +283,31 @@ func Start(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	if cfg.Ctx == 0 {
 		cfg.Ctx = 16384
 	}
+	fit := cfg.Ctx < 0 && cfg.GPU == 0
+	if cfg.Ctx < 0 {
+		cfg.Ctx = 0 // llama-server: the context the model was trained with
+	}
 	if cfg.GPU == 0 {
 		cfg.GPU = 99
 	}
 	args := []string{
 		"-m", cfg.Model, "--host", "127.0.0.1", "--port", fmt.Sprint(cfg.Port),
-		"-ngl", fmt.Sprint(cfg.GPU), "-c", fmt.Sprint(cfg.Ctx), "-np", "1", "--no-webui",
+		"-c", fmt.Sprint(cfg.Ctx), "-np", "1", "--no-webui", "--jinja", "-fa", "on",
+	}
+	if !fit {
+		// all layers on the GPU; with a full context, llama-server instead
+		// fits what it can into free memory
+		args = append(args, "-ngl", fmt.Sprint(cfg.GPU))
+	}
+	if strings.Contains(filepath.Base(cfg.Model), "Bonsai") {
+		// the model card's non-thinking sampling (requests set temperature)
+		args = append(args, "--top-p", "0.8", "--top-k", "20", "--min-p", "0")
 	}
 	args = append(args, cfg.Extra...)
 	start := time.Now()
 	cmd := exec.Command(cfg.Bin, args...)
+	// die with the parent: a killed eval must not leave a server holding the GPU
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if cfg.LogPath != "" {
 		f, err := os.Create(cfg.LogPath)
 		if err != nil {

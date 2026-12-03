@@ -1,0 +1,122 @@
+# HELD OUT families on the tasker fixture (TOML configs, run log, JSON jobs).
+# Written 2026-12-02 after the webapp dev families; not used for tuning.
+# Look at per-family aggregates only.
+id: t-cfg-1
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: How many workers does prod use?
+check: {answer: '\b8\b|\beight\b', unchanged: true}
+tags: [tfam]
+---
+id: t-cfg-2
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: What is the retry base delay in dev?
+check: {answer: '\b5\b', unchanged: true}
+tags: [tfam]
+---
+id: t-cfg-3
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: How many retry attempts are configured for prod?
+check: {answer: '\b6\b|\bsix\b', unchanged: true}
+tags: [tfam]
+---
+id: t-cfg-4
+family: toml-lookup
+fixture: fixtures/tasker
+prompt: What's the runner timeout in dev?
+check: {answer: '90 ?s', unchanged: true}
+tags: [tfam]
+---
+id: t-log-1
+family: run-log
+fixture: fixtures/tasker
+prompt: When did refresh-cache last fail?
+check: {answer: '2026-11-17.{0,6}20:04', unchanged: true}
+tags: [tfam]
+---
+id: t-log-2
+family: run-log
+fixture: fixtures/tasker
+prompt: When was the last run of compact-db, whatever its result?
+check: {answer: '2026-11-18.{0,6}02:36', unchanged: true}
+tags: [tfam]
+---
+id: t-log-3
+family: run-log
+fixture: fixtures/tasker
+prompt: When did mail-queue last succeed?
+check: {answer: '2026-11-18.{0,6}01:00', unchanged: true}
+tags: [tfam]
+---
+id: t-log-4
+family: run-log
+fixture: fixtures/tasker
+prompt: When did audit-trail last fail?
+check: {answer: '2026-11-17.{0,6}05:43', unchanged: true}
+tags: [tfam]
+---
+id: t-set-1
+family: toml-change
+fixture: fixtures/tasker
+prompt: Set prod workers to 12.
+check:
+  changed: [config/prod.toml]
+  script: python3 -c "import tomllib as t;c=t.load(open('config/prod.toml','rb'));d=t.load(open('config/dev.toml','rb'));assert c['runner']['workers']==12 and c['runner']['timeout']=='15m' and c['retry']['attempts']==6 and d['runner']['workers']==2"
+tags: [tfam, edit]
+---
+id: t-set-2
+family: toml-change
+fixture: fixtures/tasker
+prompt: Use 4 retry attempts in dev.
+check:
+  changed: [config/dev.toml]
+  script: python3 -c "import tomllib as t;c=t.load(open('config/dev.toml','rb'));p=t.load(open('config/prod.toml','rb'));assert c['retry']['attempts']==4 and c['retry']['base_delay']==5 and p['retry']['attempts']==6"
+tags: [tfam, edit]
+---
+id: t-set-3
+family: toml-change
+fixture: fixtures/tasker
+prompt: Change the prod runner timeout to 30m.
+check:
+  changed: [config/prod.toml]
+  script: python3 -c "import tomllib as t;c=t.load(open('config/prod.toml','rb'));assert c['runner']['timeout']=='30m' and c['runner']['workers']==8"
+tags: [tfam, edit]
+---
+id: t-set-4
+family: toml-change
+fixture: fixtures/tasker
+prompt: Set the retry base delay in dev to 10.
+check:
+  changed: [config/dev.toml]
+  script: python3 -c "import tomllib as t;c=t.load(open('config/dev.toml','rb'));assert c['retry']['base_delay']==10 and c['retry']['attempts']==3"
+tags: [tfam, edit]
+---
+id: t-job-1
+family: job-lookup
+fixture: fixtures/tasker
+prompt: How often does sync-users run?
+check: {answer: '\b1 ?d\b|daily|once a day|every day', unchanged: true}
+tags: [tfam]
+---
+id: t-job-2
+family: job-lookup
+fixture: fixtures/tasker
+prompt: What priority does nightly-report have?
+check: {answer: '\b2\b', unchanged: true}
+tags: [tfam]
+---
+id: t-job-3
+family: job-lookup
+fixture: fixtures/tasker
+prompt: What interval is backup-db scheduled at?
+check: {answer: '12 ?h', unchanged: true}
+tags: [tfam]
+---
+id: t-job-4
+family: job-lookup
+fixture: fixtures/tasker
+prompt: What tags does backup-db have?
+check: {answer: '(?s)cache.*billing|billing.*cache', unchanged: true}
+tags: [tfam]

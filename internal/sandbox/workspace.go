@@ -540,3 +540,85 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 
 // ShQuote quotes s for the guest shell.
 func ShQuote(s string) string { return shQuote(s) }
+
+// Snapshot is the edit buffer's state at a moment, for trying a command and
+// undoing it (Restore).
+type Snapshot struct {
+	buf     map[string][]byte
+	deleted map[string]bool
+}
+
+// Snapshot copies the edit buffer's state.
+func (w *Workspace) Snapshot() Snapshot {
+	s := Snapshot{buf: map[string][]byte{}, deleted: map[string]bool{}}
+	for k, v := range w.buf {
+		s.buf[k] = v
+	}
+	for k := range w.deleted {
+		s.deleted[k] = true
+	}
+	return s
+}
+
+// content is a path's contents under a buffer state; ok=false when absent.
+func (w *Workspace) content(buf map[string][]byte, deleted map[string]bool, c string) ([]byte, bool) {
+	if deleted[c] {
+		return nil, false
+	}
+	if b, ok := buf[c]; ok {
+		return b, true
+	}
+	b, err := w.readHost(c)
+	return b, err == nil
+}
+
+// ChangedSince lists paths whose contents differ from the snapshot (call
+// Sync first so commands' changes are in the buffer).
+func (w *Workspace) ChangedSince(s Snapshot) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range []map[string]bool{keysOf(w.buf), w.deleted, keysOf(s.buf), s.deleted} {
+		for c := range m {
+			if seen[c] {
+				continue
+			}
+			seen[c] = true
+			a, aok := w.content(s.buf, s.deleted, c)
+			b, bok := w.content(w.buf, w.deleted, c)
+			if aok != bok || !bytes.Equal(a, b) {
+				out = append(out, c)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func keysOf(m map[string][]byte) map[string]bool {
+	out := map[string]bool{}
+	for k := range m {
+		out[k] = true
+	}
+	return out
+}
+
+// Restore puts the guest's /work and the buffer back to a snapshot.
+func (w *Workspace) Restore(ctx context.Context, s Snapshot) error {
+	for _, c := range w.ChangedSince(s) {
+		if data, ok := w.content(s.buf, s.deleted, c); ok {
+			if err := w.WriteFile(ctx, c, data); err != nil {
+				return err
+			}
+		} else if _, err := w.Exec(ctx, "rm -f "+shQuote(WorkDir+"/"+c), ExecOptions{Cwd: "/"}); err != nil {
+			return err
+		}
+	}
+	w.buf, w.deleted = map[string][]byte{}, map[string]bool{}
+	for k, v := range s.buf {
+		w.buf[k] = v
+	}
+	for k := range s.deleted {
+		w.deleted[k] = true
+	}
+	return nil
+}

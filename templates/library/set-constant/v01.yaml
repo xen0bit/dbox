@@ -1,0 +1,30 @@
+procedure: set-constant
+version: v01
+author: seed
+note: 'Seed example. Change the value of a named module-level constant. Name and new value are written in the request as in the code.'
+examples:
+- 'Change MAX_ITEMS to 200.'
+- 'Set DEFAULT_TIMEOUT to 45.'
+- 'Make RETRY_LIMIT 5 instead.'
+entry:
+- noul: 'Does the request ask to change the value of one named constant in the code?'
+  yes: 'the request names one constant and the new value it should have'
+  no: 'the request asks a question about the code, or asks for new logic'
+nodes:
+- id: name
+  span: 'The name of the constant, exactly as the request writes it'
+- id: value
+  span: 'The new value the request asks for'
+- id: hits
+  run: |-
+    rg -n --no-heading '^{name}\s*=' .
+- id: line
+  choice: 'Which line assigns the constant {name}?'
+  present: 'Does one of `options` assign {name}?'
+  options:
+    lines_of: hits
+- write:
+    path: '{line|path}'
+    old: '{line|line}'
+    new: '{name} = {value}'
+- reply: 'Set {name} to {value} in {line|path}.'

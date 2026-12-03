@@ -19,10 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/xen0bit/dbox/internal/agent"
-	"github.com/xen0bit/dbox/internal/decide"
-	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
-	"github.com/xen0bit/dbox/internal/tmpl"
 	"github.com/xen0bit/dbox/internal/trace"
 )
 
@@ -34,6 +31,7 @@ type Task struct {
 	Prompts []string `yaml:"prompts"` // multi-turn: run in order, check after the last
 	Check   Check    `yaml:"check"`
 	Tags    []string `yaml:"tags"`
+	Family  string   `yaml:"family"` // episodic: variants of one family run in order, sharing the library
 	Note    string   `yaml:"note"`
 	Path    string   `yaml:"-"`
 }
@@ -101,6 +99,7 @@ func LoadTasks(benchDir string, filter []string) ([]*Task, error) {
 // Result is one task's outcome.
 type Result struct {
 	Task      string   `json:"task"`
+	Family    string   `json:"family,omitempty"`
 	Tags      []string `json:"tags"`
 	Pass      bool     `json:"pass"`
 	Why       string   `json:"why,omitempty"`
@@ -213,22 +212,14 @@ func Summarize(recs []trace.Record) Stats {
 	return s
 }
 
-// Runner holds what tasks share: models, templates, options.
+// Runner holds what tasks share: the agent's configuration (models,
+// library, limits) and where the benchmark lives.
 type Runner struct {
 	BenchDir string
-	T        *tmpl.Set
-	Flow     string
-	D        decide.Model
-	G        llm.Generator // nil: decision-only
-	Versions map[string]string
+	Agent    agent.Config // W and Trace are set per task; Library persists across tasks (episodic)
 	Wasm     string
 	CacheDir string
-	OutDir   string        // runs/<name>
-	Store    *tmpl.Store   // learned snippets (nil: none)
-	Oracle   *agent.Oracle // stands in for the LLM on some templates
-	DenyLLM  map[string]bool
-	Grow     bool // let the agent add to Store
-	Pool     *agent.Pool
+	OutDir   string // runs/<name>
 	Log      func(format string, args ...any)
 }
 
@@ -296,7 +287,7 @@ func (r *Runner) Run(ctx context.Context, tasks []*Task) ([]Result, error) {
 }
 
 func (r *Runner) runOne(ctx context.Context, t *Task, b booted) (res Result) {
-	res = Result{Task: t.ID, Tags: t.Tags}
+	res = Result{Task: t.ID, Family: t.Family, Tags: t.Tags}
 	start := time.Now()
 	defer func() { res.Seconds = time.Since(start).Seconds() }()
 	if b.err != nil {
@@ -311,21 +302,10 @@ func (r *Runner) runOne(ctx context.Context, t *Task, b booted) (res Result) {
 		return res
 	}
 	res.TraceFile = tw.Path()
-	a, err := agent.New(r.T, r.Flow, r.D, r.G, w, tw)
-	if err != nil {
-		res.Error = err.Error()
-		return res
-	}
-	for k, v := range r.Versions {
-		a.Versions[k] = v
-	}
-	a.Store, a.GrowOn = r.Store, r.Grow
-	a.Oracle, a.DenyLLM = r.Oracle, r.DenyLLM
-	if r.Pool != nil {
-		pc := *r.Pool
-		a.Pool = &pc
-	}
-	a.ListFiles(ctx, 400)
+	cfg := r.Agent
+	cfg.W, cfg.Trace = w, tw
+	a := agent.New(cfg)
+	a.SetFiles(agent.ListFiles(ctx, w, 400))
 	for _, p := range t.Prompts {
 		tctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		reply, err := a.Turn(tctx, p)
@@ -531,3 +511,38 @@ func RunDirs(runsDir string) []string {
 
 // WG is a tiny helper for tests.
 var _ sync.Locker = (*sync.Mutex)(nil)
+
+// FamilyRow summarises one task family: the first variant (expected to miss
+// the library) against the later ones (expected to be served by it).
+type FamilyRow struct {
+	Family              string
+	FirstPass           bool
+	FirstLLM, FirstExec int
+	Later, LaterPass    int
+	LaterLLM, LaterExec int // totals over later variants
+}
+
+// Families groups results by family, in run order.
+func Families(res []Result) []FamilyRow {
+	var out []FamilyRow
+	idx := map[string]int{}
+	for _, r := range res {
+		if r.Family == "" {
+			continue
+		}
+		i, ok := idx[r.Family]
+		if !ok {
+			idx[r.Family] = len(out)
+			out = append(out, FamilyRow{Family: r.Family, FirstPass: r.Pass, FirstLLM: r.Stats.LLMCalls, FirstExec: len(r.Commands)})
+			continue
+		}
+		f := &out[i]
+		f.Later++
+		if r.Pass {
+			f.LaterPass++
+		}
+		f.LaterLLM += r.Stats.LLMCalls
+		f.LaterExec += len(r.Commands)
+	}
+	return out
+}

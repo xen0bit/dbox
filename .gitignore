@@ -5,3 +5,7 @@
 /cal/runs/
 *.test
 /models/
+__pycache__/
+/scratch/
+/corpus/
+/dbox

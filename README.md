@@ -40,10 +40,23 @@ for comparison.
 
 ## Usage
 
-    go build -o bin/dbox ./cmd/dbox
+    make build                          # bin/dbox (make wasm builds the sandbox image, needs Docker)
     bin/dbox doctor
-    bin/dbox ~/some/project            # interactive; /diff, /apply, /why, /trace
+    bin/dbox --llm-url http://127.0.0.1:9944 ~/some/project   # the chat UI
+    make run DIR=~/some/project LLM_URL=http://127.0.0.1:9944  # the same
     bin/dbox exec --mount DIR -- ls     # one sandboxed command
+
+The chat is a full-screen terminal UI. It streams the LLM's reasoning and reply
+as they are generated, shows d1's route, every command and file edit with its
+output, the checks of d1's results, and learning as it happens; the reply shows
+up before learning finishes. Edits stay in the sandbox until `/apply` (which
+asks first). `/help` lists keys and commands (`/diff /apply /discard /library
+/why /context /compact /trust /think /reset`); ctrl+o shows everything; esc
+stops a turn. `--plain` (or a pipe) gives the line-by-line REPL. The procedure
+library is per project, under `~/.local/share/dbox/projects/`.
+`--trust N` (default 3): the LLM checks a procedure's results against the
+project until N in a row were right, before d1 serves it alone; `--spot M`
+(default 5) still checks every Mth.
 
 ### Benchmarks
 

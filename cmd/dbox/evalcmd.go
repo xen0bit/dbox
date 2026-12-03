@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 	"github.com/xen0bit/dbox/internal/eval"
 	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
-	"github.com/xen0bit/dbox/internal/tmpl"
 	"github.com/xen0bit/dbox/internal/trace"
 )
 
@@ -30,30 +30,6 @@ func runsDir() string {
 		return d
 	}
 	return "runs"
-}
-
-// liveVersions resolves every node and llm template the flow can use.
-func liveVersions(t *tmpl.Set, overrides map[string]string) (map[string]string, map[string]string) {
-	vers, hashes := map[string]string{}, map[string]string{}
-	for name := range t.Nodes {
-		ref := name
-		if v := overrides[name]; v != "" {
-			ref += "@" + v
-		}
-		if n, err := t.Node(ref); err == nil {
-			vers[name], hashes[n.ID()] = n.Version, n.DefHash
-		}
-	}
-	for name := range t.LLMs {
-		ref := name
-		if v := overrides[name]; v != "" {
-			ref += "@" + v
-		}
-		if l, err := t.LLM(ref); err == nil {
-			vers[name], hashes[l.ID()] = l.Version, l.DefHash
-		}
-	}
-	return vers, hashes
 }
 
 func init() {
@@ -99,43 +75,23 @@ func init() {
 func evalRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("eval run", flag.ExitOnError)
 	name := fs.String("name", "", "run name (default: timestamp)")
-	noLLM := fs.Bool("no-llm", false, "decision model only")
-	flow := fs.String("flow", "", "flow (default: active)")
 	note := fs.String("note", "", "what this run tests")
 	bench := fs.String("bench", "bench", "bench directory")
-	denyLLM := fs.String("deny-llm", "", "LLM templates that get no text (comma list)")
-	oracleFile := fs.String("oracle", "", "oracle entries (exp E2): a stronger model's text served for --oracle-roles")
-	oracleRoles := fs.String("oracle-roles", "propose,write_block", "LLM templates the oracle answers")
-	grow := fs.Bool("grow", false, "let the agent learn snippets into the run's store")
-	storeFrom := fs.String("store", "", "start from a copy of this learned store (a dir, or a run name)")
 	decider := fs.String("decide", "d1", "decision model: d1, d1-enum, URL of a /v1/systemone server, or split:URL")
-	llmModel := fs.String("llm-model", "", "GGUF for the LLM (default LFM3-1.7B)")
-	llmURL := fs.String("llm-url", "", "use a running llama-server instead of starting one")
-	llmServerTmpl := fs.Bool("llm-server-template", false, "render prompts with the model's own chat template (non-ChatML models)")
-	arch := fs.String("arch", "flow", "agent architecture: flow (snippet graph) or pool (LLM proposes K, decision model picks)")
-	poolK := fs.Int("k", 1, "pool: samples per prompt per step")
-	poolPrompts := fs.String("prompts", "act:mixed", "pool: LLM prompt variants (comma list)")
-	poolSnip := fs.Bool("pool-snippets", false, "pool: add the decision model's snippet composition as a candidate")
-	poolExtract := fs.Bool("pool-extract", true, "pool: add output lines as reply candidates")
-	poolSelect := fs.String("select", "greedy", "pool: which sampled command runs: greedy | vote | decide")
-	poolStop := fs.String("stop", "llm", "pool: who stops: llm | decide | either | choice | limit")
-	poolStopAt := fs.Float64("stop-at", 0.5, "pool: pool_stop P(done) threshold")
-	poolCheckAt := fs.Float64("check-at", 0.5, "pool: stop=verify sends an answer back below this P(supported)")
-	poolSeed := fs.Int("seed", 0, "pool: seed offset for samples")
-	poolProbe := fs.Bool("probe", false, "pool: try each edit candidate, run a check, undo; the picker sees the results")
-	poolReply := fs.String("reply", "greedy", "pool: which reply: greedy | decide")
-	var nodes multiFlag
-	fs.Var(&nodes, "node", "template version override NAME@VER (repeatable)")
+	llmURL := fs.String("llm-url", "", "the LLM: a running OpenAI-compatible server (default: start llama-server with --llm-model)")
+	llmModel := fs.String("llm-model", "", "GGUF to start llama-server with when no --llm-url")
+	loopThink := fs.String("loop-think", "", "reasoning effort for the LLM loop (e.g. medium); empty: thinking off")
+	authorURL := fs.String("author-url", "", "the author LLM (default: the LLM)")
+	authorThink := fs.String("author-think", "", "reasoning effort for authoring calls (author, judge, gates)")
+	arch := fs.String("arch", "lib", "lib: library + d1 first, the LLM when d1 cannot; loop: the LLM alone")
+	libSeed := fs.String("lib-seed", "", "start the run's library as a copy of this directory")
+	learn := fs.Bool("learn", true, "lib: let the LLM add and fix procedures")
+	steps := fs.Int("steps", 12, "LLM loop step limit")
+	seed := fs.Int("seed", 0, "LLM sampling seed")
+	attempts := fs.Int("attempts", 3, "author attempts per procedure")
+	trust := fs.Int("trust", 0, "lib: results checked right (by the LLM, against the project) before a procedure serves unchecked; 0: unchecked from the start")
+	spot := fs.Int("spot", 0, "lib: with --trust, check every Nth result of a trusted procedure anyway; 0: never")
 	fs.Parse(args)
-	t, err := tmpl.Load(templatesDir())
-	if err != nil {
-		return err
-	}
-	overrides := map[string]string{}
-	for _, n := range nodes {
-		k, v, _ := strings.Cut(n, "@")
-		overrides[k] = v
-	}
 	tasks, err := eval.LoadTasks(*bench, fs.Args())
 	if err != nil {
 		return err
@@ -145,9 +101,6 @@ func evalRun(ctx context.Context, args []string) error {
 	}
 	if *name == "" {
 		*name = time.Now().Format("20060102-150405")
-		if *noLLM {
-			*name += "-nollm"
-		}
 	}
 	out := filepath.Join(runsDir(), *name)
 	if _, err := os.Stat(out); err == nil {
@@ -160,86 +113,56 @@ func evalRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var g llm.Generator
-	if !*noLLM {
-		if *llmURL != "" {
-			g = &llm.Client{URL: *llmURL, HTTP: &http.Client{}, ServerTemplate: *llmServerTmpl}
-		} else {
-			s, err := llm.Start(ctx, llm.ServerConfig{Model: *llmModel, LogPath: filepath.Join(out, "llama-server.log")})
-			if err != nil {
+	url := *llmURL
+	if url == "" {
+		s, err := llm.Start(ctx, llm.ServerConfig{Model: *llmModel, LogPath: filepath.Join(out, "llama-server.log")})
+		if err != nil {
+			return err
+		}
+		defer s.Stop()
+		url = s.URL
+	}
+	cfg := agent.Config{D: d, LLM: &llm.Client{URL: url, HTTP: &http.Client{}, Think: *loopThink},
+		Steps: *steps, Seed: *seed, Attempts: *attempts, Trust: *trust, Spot: *spot, Learn: *learn, Seeds: filepath.Join(templatesDir(), "library")}
+	if *authorURL != "" || *authorThink != "" {
+		u := *authorURL
+		if u == "" {
+			u = url
+		}
+		cfg.Author = &llm.Client{URL: u, HTTP: &http.Client{}, Think: *authorThink}
+	}
+	switch *arch {
+	case "lib":
+		cfg.Library = filepath.Join(out, "library")
+		if *libSeed != "" {
+			if err := copyTree(*libSeed, cfg.Library); err != nil {
 				return err
 			}
-			defer s.Stop()
-			s.ServerTemplate = *llmServerTmpl
-			g = s
 		}
+		if err := os.MkdirAll(cfg.Library, 0o755); err != nil {
+			return err
+		}
+	case "loop":
+	default:
+		return fmt.Errorf("unknown --arch %q (lib, loop)", *arch)
 	}
 	wasm, err := sandbox.FindWasm()
 	if err != nil {
 		return err
 	}
-	vers, hashes := liveVersions(t, overrides)
-	fl, err := t.Flow(*flow)
-	if err != nil {
-		return err
-	}
-	storeDir := filepath.Join(out, "store")
-	if *storeFrom != "" {
-		from := *storeFrom
-		if st, err := os.Stat(filepath.Join(runsDir(), from, "store")); err == nil && st.IsDir() {
-			from = filepath.Join(runsDir(), from, "store")
-		}
-		if err := tmpl.CopyStore(from, storeDir); err != nil {
-			return err
-		}
-	}
-	store, err := tmpl.OpenStore(storeDir)
-	if err != nil {
-		return err
-	}
-	meta := eval.Meta{Decide: *decider, LLMModel: *llmModel + *llmURL, Name: *name, Started: time.Now(), Flow: fl.Flow, LLM: !*noLLM, Versions: vers, DefHash: hashes, Tasks: len(tasks), Note: *note,
-		StoreFrom: *storeFrom, Grow: *grow, LearnedStart: store.Count()}
-	writeMeta := func() {
-		mb, _ := json.MarshalIndent(meta, "", "  ")
-		os.WriteFile(filepath.Join(out, "meta.json"), mb, 0o644)
-	}
-	writeMeta()
-	var orc *agent.Oracle
-	if *oracleFile != "" {
-		if orc, err = agent.LoadOracle(*oracleFile, strings.Split(*oracleRoles, ",")); err != nil {
-			return err
-		}
-		meta.Note += fmt.Sprintf(" [oracle %s: %s]", filepath.Base(*oracleFile), *oracleRoles)
-		writeMeta()
-	}
-	deny := map[string]bool{}
-	for _, d := range strings.Split(*denyLLM, ",") {
-		if d = strings.TrimSpace(d); d != "" {
-			deny[d] = true
-		}
-	}
-	if len(deny) > 0 {
-		meta.Note += " [deny " + *denyLLM + "]"
-		writeMeta()
-	}
-	var pool *agent.Pool
-	if *arch == "pool" {
-		pool = &agent.Pool{K: *poolK, Prompts: strings.Split(*poolPrompts, ","), Snippets: *poolSnip, Extract: *poolExtract,
-			Select: *poolSelect, Stop: *poolStop, StopAt: *poolStopAt, Reply: *poolReply, CheckAt: *poolCheckAt, Seed: *poolSeed, Probe: *poolProbe}
-		meta.Arch = fmt.Sprintf("pool k=%d prompts=%s select=%s stop=%s@%.2f/check@%.2f reply=%s snippets=%v extract=%v seed=%d probe=%v", *poolK, *poolPrompts, *poolSelect, *poolStop, *poolStopAt, *poolCheckAt, *poolReply, *poolSnip, *poolExtract, *poolSeed, *poolProbe)
-		writeMeta()
-	}
-	r := &eval.Runner{Pool: pool, DenyLLM: deny, Oracle: orc, BenchDir: *bench, T: t, Flow: *flow, D: d, G: g, Versions: overrides, Wasm: wasm, Store: store, Grow: *grow,
-		CacheDir: filepath.Join(cacheDir(), "wazero"), OutDir: out, Log: func(f string, a ...any) { fmt.Fprintf(os.Stderr, f, a...) }}
-	fmt.Fprintf(os.Stderr, "run %s: %d tasks, llm=%v\n", *name, len(tasks), !*noLLM)
+	meta := eval.Meta{Decide: *decider, LLMModel: *llmModel + *llmURL, Name: *name, Started: time.Now(), LLM: true, Tasks: len(tasks), Note: *note,
+		Arch: fmt.Sprintf("%s seed=%s learn=%v steps=%d attempts=%d trust=%d spot=%d loop-think=%s author-url=%s author-think=%s", *arch, *libSeed, *learn, *steps, *attempts, *trust, *spot, *loopThink, *authorURL, *authorThink)}
+	mb, _ := json.MarshalIndent(meta, "", "  ")
+	os.WriteFile(filepath.Join(out, "meta.json"), mb, 0o644)
+	r := &eval.Runner{Agent: cfg, BenchDir: *bench, Wasm: wasm, CacheDir: filepath.Join(cacheDir(), "wazero"), OutDir: out,
+		Log: func(f string, a ...any) { fmt.Fprintf(os.Stderr, f, a...) }}
+	fmt.Fprintf(os.Stderr, "run %s: %d tasks, arch=%s\n", *name, len(tasks), *arch)
 	res, err := r.Run(ctx, tasks)
 	if err != nil {
 		return err
 	}
-	meta.LearnedEnd = store.Count()
-	writeMeta()
 	printAggregate(*name, eval.Sum(res))
-	fmt.Printf("  store: %d -> %d learned snippets (%s)\n", meta.LearnedStart, meta.LearnedEnd, storeDir)
+	printFamilies(eval.Families(res))
 	return nil
 }
 
@@ -266,7 +189,6 @@ func printAggregate(name string, a eval.Aggregate) {
 }
 
 func evalBoard(args []string) error {
-	t, _ := tmpl.Load(templatesDir())
 	fmt.Printf("%-28s %-6s %7s %6s %6s %6s %7s %7s %9s %s\n", "run", "llm", "pass", "share", "noLLM", "hand", "seaml", "dec_s", "store", "notes")
 	for _, dir := range eval.RunDirs(runsDir()) {
 		m, rs, err := eval.LoadRun(dir)
@@ -274,36 +196,10 @@ func evalBoard(args []string) error {
 			continue
 		}
 		a := eval.Sum(rs)
-		stale := staleness(t, m)
 		fmt.Printf("%-28s %-6v %3d/%-3d %6.2f %6d %6d %7d %7.1f %4d→%-4d %s%s\n", filepath.Base(dir), m.LLM, a.Passed, a.Tasks, a.DecisionShare(),
-			a.PassNoLLM, a.Handoffs, a.Seamless, a.DecisionMS/1000, m.LearnedStart, m.LearnedEnd, stale, m.Note)
+			a.PassNoLLM, a.Handoffs, a.Seamless, a.DecisionMS/1000, m.LearnedStart, m.LearnedEnd, "", m.Note)
 	}
 	return nil
-}
-
-// staleness names templates whose definition changed since the run.
-func staleness(t *tmpl.Set, m eval.Meta) string {
-	if t == nil {
-		return ""
-	}
-	var changed []string
-	for id, h := range m.DefHash {
-		name, ver, _ := strings.Cut(id, "@")
-		cur := ""
-		if n, err := t.Node(id); err == nil && t.Nodes[name] != nil {
-			cur = n.DefHash
-		} else if l, err := t.LLM(id); err == nil {
-			cur = l.DefHash
-		}
-		if cur != "" && cur != h {
-			changed = append(changed, name+"@"+ver)
-		}
-	}
-	if len(changed) == 0 {
-		return ""
-	}
-	sort.Strings(changed)
-	return "STALE(" + strings.Join(changed, ",") + ") "
 }
 
 func evalCompare(args []string) error {
@@ -446,7 +342,9 @@ func printReport(recs []trace.Record) {
 		g.n++
 		g.ms += r.MS
 		b, _ := json.Marshal(r.Outcomes)
-		var m map[string]tmpl.Outcome
+		var m map[string]struct {
+			Prob float64 `json:"prob"`
+		}
 		json.Unmarshal(b, &m)
 		for _, o := range m {
 			g.probs = append(g.probs, o.Prob)
@@ -473,4 +371,50 @@ func printReport(recs []trace.Record) {
 		}
 		fmt.Printf("%-20s %6d %8.1f %7.0f%% %8.2f\n", n, g.n, g.ms/float64(g.n), 100*float64(low)/float64(max(len(g.probs), 1)), med)
 	}
+}
+
+func printFamilies(fs []eval.FamilyRow) {
+	if len(fs) == 0 {
+		return
+	}
+	fmt.Printf("  families (first variant | later variants: pass, llm calls/task, executions/task):\n")
+	for _, f := range fs {
+		d := float64(max(f.Later, 1))
+		fmt.Printf("    %-16s first %-4v llm=%-3d exec=%-3d | later %d/%d llm=%.1f exec=%.1f\n", f.Family, f.FirstPass, f.FirstLLM, f.FirstExec,
+			f.LaterPass, f.Later, float64(f.LaterLLM)/d, float64(f.LaterExec)/d)
+	}
+}
+
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		t := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(t, 0o755)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(t, b, 0o644)
+	})
+}
+
+// summarize is a node's outcomes on one line.
+func summarize(o any) string {
+	b, _ := json.Marshal(o)
+	return oneLine(string(b), 160)
+}
+
+func provString(p []trace.Prov) string {
+	var parts []string
+	for _, x := range p {
+		if x.Chars > 0 {
+			parts = append(parts, fmt.Sprintf("%s:%d", x.Source, x.Chars))
+		}
+	}
+	return strings.Join(parts, ",")
 }

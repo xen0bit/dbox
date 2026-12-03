@@ -1,0 +1,75 @@
+# DEV set for fast iteration (train fixture pyproj; edit-heavy, checked by
+# hidden asserts). Tune against this, never against heldout*. The fixture's
+# own test suite has a pre-existing failure (count_items), on purpose.
+id: d-skip-comments
+fixture: fixtures/pyproj
+prompt: 'Do the TODO in parse_file: lines starting with "#" must be skipped.'
+check:
+  changed: [src/inventory/parser.py]
+  script: |
+    printf '# header\nA1, apple, 3, 0.5\n\n  # note\nB2, banana, 10, 0.25\n' > /tmp/x.csv && PYTHONPATH=src python3 -c "
+    from inventory.parser import parse_file
+    r = parse_file('/tmp/x.csv'); assert [i['sku'] for i in r] == ['A1', 'B2'], r"
+tags: [dev, edit, feature]
+---
+id: d-sort-low-stock
+fixture: fixtures/pyproj
+prompt: 'Do the TODO in low_stock so it returns the skus sorted by quantity, lowest first.'
+check:
+  changed: [src/inventory/store.py]
+  script: |
+    PYTHONPATH=src python3 -c "
+    from inventory import Store, parse_line
+    s = Store()
+    for l in ['A1, a, 4, 1', 'B2, b, 1, 1', 'C3, c, 9, 1', 'D4, d, 2, 1']: s.add(parse_line(l))
+    assert s.low_stock() == ['B2', 'D4', 'A1'], s.low_stock()"
+tags: [dev, edit, feature]
+---
+id: d-quoted-names
+fixture: fixtures/pyproj
+prompt: 'Do the TODO in parser.py so names in double quotes may contain commas, e.g. `C3, "nuts, salted", 2, 1.5`.'
+check:
+  changed: [src/inventory/parser.py]
+  script: |
+    PYTHONPATH=src python3 -c "
+    from inventory.parser import parse_line
+    r = parse_line('C3, \"nuts, salted\", 2, 1.5'); assert r == {'sku': 'C3', 'name': 'nuts, salted', 'qty': 2, 'price': 1.5}, r
+    assert parse_line('A1, apple, 3, 0.5')['name'] == 'apple'"
+tags: [dev, edit, feature]
+---
+id: d-max-items-param
+fixture: fixtures/pyproj
+prompt: 'Make the store''s capacity configurable: Store(max_items=...) with MAX_ITEMS as the default.'
+check:
+  changed: [src/inventory/store.py]
+  script: |
+    PYTHONPATH=src python3 -c "
+    from inventory import Store, parse_line
+    s = Store(max_items=1); s.add(parse_line('A1, a, 1, 1'))
+    try:
+        s.add(parse_line('B2, b, 1, 1')); raise SystemExit('no limit')
+    except RuntimeError: pass
+    t = Store(); [t.add(parse_line(f'X{i}, x, 1, 1')) for i in range(50)]"
+tags: [dev, edit, feature]
+---
+id: d-rename-total-value
+fixture: fixtures/pyproj
+prompt: 'Rename the Store method total_value to inventory_value everywhere (code and tests).'
+check:
+  changed: [src/inventory/store.py, src/inventory/report.py, tests/test_store.py]
+  script: "! grep -rn --include='*.py' 'total_value' src tests && python3 -m unittest discover -s tests 2>&1 | grep -q 'Ran 3' && PYTHONPATH=src python3 -c 'from inventory import Store, parse_line; from inventory.report import format_report; s = Store(); s.add(parse_line(\"A1, a, 2, 1.5\")); assert s.inventory_value() == 3.0; assert \"3.00\" in format_report(s)'"
+tags: [dev, edit, refactor, multifile]
+---
+id: d-add-remove
+fixture: fixtures/pyproj
+prompt: 'Add a Store.remove(sku) method that deletes the item and raises KeyError when the sku is not in the store.'
+check:
+  changed: [src/inventory/store.py]
+  script: |
+    PYTHONPATH=src python3 -c "
+    from inventory import Store, parse_line
+    s = Store(); s.add(parse_line('A1, a, 1, 1')); s.remove('A1'); assert s.items == {}
+    try:
+        s.remove('A1'); raise SystemExit('no KeyError')
+    except KeyError: pass"
+tags: [dev, edit, feature]

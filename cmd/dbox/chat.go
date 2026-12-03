@@ -3,35 +3,39 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/xen0bit/dbox/internal/agent"
 	"github.com/xen0bit/dbox/internal/decide"
+	"github.com/xen0bit/dbox/internal/lib"
 	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
-	"github.com/xen0bit/dbox/internal/tmpl"
 	"github.com/xen0bit/dbox/internal/trace"
 )
 
-// templatesDir finds templates/: $DBOX_TEMPLATES, ./templates, next to the binary.
+// templatesDir finds templates/ (the seed library): $DBOX_TEMPLATES,
+// ./templates, next to the binary.
 func templatesDir() string {
 	if d := os.Getenv("DBOX_TEMPLATES"); d != "" {
 		return d
 	}
-	if st, err := os.Stat("templates/active.yaml"); err == nil && !st.IsDir() {
+	if st, err := os.Stat("templates/library"); err == nil && st.IsDir() {
 		return "templates"
 	}
 	if exe, err := os.Executable(); err == nil {
 		for _, d := range []string{filepath.Join(filepath.Dir(exe), "templates"), filepath.Join(filepath.Dir(exe), "..", "templates")} {
-			if _, err := os.Stat(filepath.Join(d, "active.yaml")); err == nil {
+			if st, err := os.Stat(filepath.Join(d, "library")); err == nil && st.IsDir() {
 				return d
 			}
 		}
@@ -39,16 +43,32 @@ func templatesDir() string {
 	return "templates"
 }
 
-// stack is everything a session needs, started in parallel.
-type stack struct {
-	T  *tmpl.Set
+// projectLibrary is the project's procedure library: per project (keyed by
+// its absolute path), outside the project folder, seeded on first use.
+func projectLibrary(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256([]byte(abs))
+	lib := filepath.Join(dataDir(), "projects", filepath.Base(abs)+"-"+hex.EncodeToString(h[:4]), "library")
+	if _, err := os.Stat(lib); os.IsNotExist(err) {
+		if err := copyTree(filepath.Join(templatesDir(), "library"), lib); err != nil {
+			return "", err
+		}
+	}
+	return lib, os.MkdirAll(lib, 0o755)
+}
+
+// session is everything a chat needs, started in parallel.
+type session struct {
 	W  *sandbox.Workspace
 	D  *decide.D1
-	S  *llm.Server
+	S  *llm.Server // nil when the LLM is an endpoint
 	Tr *trace.Writer
 }
 
-func (s *stack) Close() {
+func (s *session) Close() {
 	if s.W != nil {
 		s.W.Close()
 	}
@@ -60,155 +80,180 @@ func (s *stack) Close() {
 	}
 }
 
-type stackOpts struct {
-	Dir      string
-	NoLLM    bool
-	TraceDir string
-	Quiet    bool
+// chatOpts are the chat command's settings.
+type chatOpts struct {
+	mount, llmURL, llmModel, think, authorThink, library string
+	llmCtx, window, trust, spot, steps                   int
+	noLearn, plain                                       bool
 }
 
-func startStack(ctx context.Context, o stackOpts) (*stack, error) {
-	t, err := tmpl.Load(templatesDir())
-	if err != nil {
-		return nil, err
-	}
-	s := &stack{T: t, D: &decide.D1{Opts: decide.Options()}}
+func startSession(ctx context.Context, dir, llmURL, llmModel string, llmCtx int, logf func(string, ...any)) (*session, string, error) {
+	s := &session{D: &decide.D1{Opts: decide.Options()}}
 	var wg sync.WaitGroup
 	var werr, derr, lerr error
-	logf := func(f string, a ...any) {
-		if !o.Quiet {
-			fmt.Fprintf(os.Stderr, f, a...)
-		}
-	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.W, werr = openWorkspace(ctx, o.Dir)
-		if werr == nil {
-			logf("  sandbox ready in %v\n", s.W.Boot.Round(time.Millisecond))
+		if s.W, werr = openWorkspace(ctx, dir); werr == nil {
+			logf("sandbox ready in %v", s.W.Boot.Round(time.Millisecond))
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		md, err := s.D.Open(ctx)
-		derr = err
-		if err == nil {
-			logf("  d1 ready on %s in %v\n", md.Info().Device, s.D.Load.Round(time.Millisecond))
+		if derr = err; err == nil {
+			logf("d1 ready on %s in %v", md.Info().Device, s.D.Load.Round(time.Millisecond))
 		}
 	}()
-	if !o.NoLLM {
+	url := llmURL
+	if url == "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.S, lerr = llm.Start(ctx, llm.ServerConfig{LogPath: filepath.Join(cacheDir(), "llama-server.log")})
-			if lerr == nil {
-				logf("  lfm3 ready in %v\n", s.S.Load.Round(time.Millisecond))
+			if s.S, lerr = llm.Start(ctx, llm.ServerConfig{Model: llmModel, Ctx: llmCtx, LogPath: filepath.Join(cacheDir(), "llama-server.log")}); lerr == nil {
+				logf("llm ready in %v", s.S.Load.Round(time.Millisecond))
 			}
 		}()
+	} else {
+		logf("llm at %s", url)
 	}
 	wg.Wait()
 	for _, e := range []error{werr, derr, lerr} {
 		if e != nil {
 			s.Close()
-			return nil, e
+			return nil, "", e
 		}
 	}
-	dir := o.TraceDir
-	if dir == "" {
-		dir = filepath.Join(dataDir(), "traces")
+	if s.S != nil {
+		url = s.S.URL
 	}
-	if s.Tr, err = trace.Open(dir, trace.NewSession()); err != nil {
+	var err error
+	if s.Tr, err = trace.Open(filepath.Join(dataDir(), "traces"), trace.NewSession()); err != nil {
 		s.Close()
-		return nil, err
+		return nil, "", err
 	}
-	return s, nil
+	return s, url, nil
 }
 
-func (s *stack) agent(flow string) (*agent.Agent, error) {
-	var g llm.Generator
-	if s.S != nil {
-		g = s.S
+// newAgent makes the session's agent; client is the loop's LLM client (its
+// Think can be changed between turns).
+func newAgent(ctx context.Context, o *chatOpts, s *session, url string, events func(agent.Event)) (*agent.Agent, *llm.Client, error) {
+	if o.library == "" {
+		var err error
+		if o.library, err = projectLibrary(o.mount); err != nil {
+			return nil, nil, err
+		}
 	}
-	return agent.New(s.T, flow, s.D, g, s.W, s.Tr)
+	if err := os.MkdirAll(o.library, 0o755); err != nil {
+		return nil, nil, err
+	}
+	client := &llm.Client{URL: url, HTTP: &http.Client{}, Think: o.think}
+	cfg := agent.Config{D: s.D, LLM: client, W: s.W, Trace: s.Tr, Events: events,
+		Library: o.library, Learn: !o.noLearn, Context: o.window, Steps: o.steps, Trust: o.trust, Spot: o.spot, Seeds: filepath.Join(templatesDir(), "library")}
+	if o.authorThink != "" {
+		cfg.Author = &llm.Client{URL: url, HTTP: &http.Client{}, Think: o.authorThink}
+	}
+	a := agent.New(cfg)
+	a.SetFiles(agent.ListFiles(ctx, s.W, 400))
+	return a, client, nil
 }
 
 func init() {
-	register("chat", "interactive session: dbox [chat] [--no-llm] [DIR]", func(ctx context.Context, args []string) error {
+	register("chat", "interactive session: dbox [chat] [flags] [DIR]", func(ctx context.Context, args []string) error {
 		fs := flag.NewFlagSet("chat", flag.ExitOnError)
-		mount := fs.String("mount", "", "folder to mount (or give it as the argument)")
-		noLLM := fs.Bool("no-llm", false, "decision model only")
-		flow := fs.String("flow", "", "flow name (default: active)")
-		storeDir := fs.String("store", filepath.Join(dataDir(), "store"), "learned snippet store")
-		noGrow := fs.Bool("no-grow", false, "do not learn new snippets")
+		var o chatOpts
+		fs.StringVar(&o.mount, "mount", "", "folder to work in (or give it as the argument)")
+		fs.StringVar(&o.llmURL, "llm-url", "", "the LLM: an OpenAI-compatible endpoint (default: start llama-server with --llm-model)")
+		fs.StringVar(&o.llmModel, "llm-model", "", "GGUF to start llama-server with when no --llm-url")
+		fs.StringVar(&o.think, "think", "", "reasoning effort for the LLM's loop (e.g. medium); empty: off")
+		fs.StringVar(&o.authorThink, "author-think", "", "reasoning effort when the LLM writes procedures")
+		fs.StringVar(&o.library, "library", "", "procedure library (default: per project under the data dir)")
+		fs.IntVar(&o.llmCtx, "ctx", 65536, "context window of the llama-server dbox starts when there is no --llm-url (65536: the most that keeps Bonsai 27B and d1 both on a 16 GB GPU); 0: the model's full trained context, partly on the CPU")
+		fs.IntVar(&o.window, "context", 0, "the LLM's context window in tokens (default: what the endpoint reports)")
+		fs.BoolVar(&o.noLearn, "no-learn", false, "use the library but do not add to it")
+		fs.IntVar(&o.steps, "steps", 40, "the LLM's tool calls per request, at most")
+		fs.IntVar(&o.trust, "trust", 3, "results the LLM checks right before a procedure serves unchecked; 0: unchecked from the start")
+		fs.IntVar(&o.spot, "spot", 5, "check every Nth result of a trusted procedure anyway; 0: never")
+		fs.BoolVar(&o.plain, "plain", false, "line-by-line REPL instead of the full-screen UI (the default when stdin or stdout is not a terminal)")
 		fs.Parse(args)
-		if *mount == "" && fs.NArg() > 0 {
-			*mount = fs.Arg(0)
+		if o.mount == "" && fs.NArg() > 0 {
+			o.mount = fs.Arg(0)
 		}
-		if *mount == "" {
-			*mount = "."
+		if o.mount == "" {
+			o.mount = "."
 		}
-		fmt.Fprintf(os.Stderr, "dbox: starting (mount %s)\n", *mount)
-		s, err := startStack(ctx, stackOpts{Dir: *mount, NoLLM: *noLLM})
-		if err != nil {
-			return err
+		if o.llmCtx == 0 {
+			o.llmCtx = -1
 		}
-		defer s.Close()
-		a, err := s.agent(*flow)
-		if err != nil {
-			return err
+		if !o.plain && term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd()) {
+			return runTUI(ctx, &o)
 		}
-		a.ListFiles(ctx, 400)
-		if a.Store, err = tmpl.OpenStore(*storeDir); err != nil {
-			return err
-		}
-		a.GrowOn = !*noGrow
-		fmt.Fprintf(os.Stderr, "  store: %d learned snippets in %s\n", a.Store.Count(), *storeDir)
-		a.Events = func(e agent.Event) {
-			p := ""
-			if e.Prob > 0 {
-				p = fmt.Sprintf(" (%.2f)", e.Prob)
-			}
-			switch e.Kind {
-			case "reply":
-				return
-			case "exec":
-				fmt.Fprintf(os.Stderr, "  \x1b[36m$ %s\x1b[0m%s\n", e.Detail, p)
-			case "handoff":
-				fmt.Fprintf(os.Stderr, "  \x1b[33m↪ llm %s\x1b[0m%s\n", e.Detail, p)
-			case "grow":
-				fmt.Fprintf(os.Stderr, "  \x1b[32m+ %s\x1b[0m%s\n", e.Detail, p)
-			default:
-				fmt.Fprintf(os.Stderr, "  \x1b[2m%s %s%s\x1b[0m\n", e.Kind, e.Detail, p)
-			}
-		}
-		fmt.Fprintf(os.Stderr, "dbox: ready. trace: %s\n  /diff /apply [path] /discard /why /trace /node NAME@VER /reset /exit\n", s.Tr.Path())
-		in := bufio.NewScanner(os.Stdin)
-		in.Buffer(make([]byte, 1<<20), 1<<20)
-		for fmt.Fprint(os.Stderr, "\n> "); in.Scan(); fmt.Fprint(os.Stderr, "\n> ") {
-			line := strings.TrimSpace(in.Text())
-			if line == "" {
-				continue
-			}
-			if strings.HasPrefix(line, "/") {
-				if done := slash(ctx, s, a, line); done {
-					return nil
-				}
-				continue
-			}
-			t := time.Now()
-			reply, err := a.Turn(ctx, line)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				continue
-			}
-			fmt.Printf("%s\n", reply)
-			fmt.Fprintf(os.Stderr, "  \x1b[2m[%v]\x1b[0m\n", time.Since(t).Round(time.Millisecond))
-		}
-		return nil
+		return runPlain(ctx, &o)
 	})
 }
 
-func slash(ctx context.Context, s *stack, a *agent.Agent, line string) bool {
+func runPlain(ctx context.Context, o *chatOpts) error {
+	fmt.Fprintf(os.Stderr, "dbox: starting (mount %s)\n", o.mount)
+	s, url, err := startSession(ctx, o.mount, o.llmURL, o.llmModel, o.llmCtx, func(f string, a ...any) { fmt.Fprintf(os.Stderr, "  "+f+"\n", a...) })
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	events := func(e agent.Event) {
+		p := ""
+		if e.Prob > 0 {
+			p = fmt.Sprintf(" (%.2f)", e.Prob)
+		}
+		switch e.Kind {
+		case "delta", "llm", "llm_done", "reply", "done", "out":
+		case "tool":
+			if e.Tool == "run" {
+				fmt.Fprintf(os.Stderr, "  \x1b[36m%s $ %s\x1b[0m\n", e.Src, e.Detail)
+			} else {
+				fmt.Fprintf(os.Stderr, "  \x1b[2m%s %s %s\x1b[0m\n", e.Src, e.Tool, e.Detail)
+			}
+		case "handoff":
+			fmt.Fprintf(os.Stderr, "  \x1b[33m↪ llm: %s\x1b[0m\n", e.Detail)
+		case "learn":
+			fmt.Fprintf(os.Stderr, "  \x1b[32m+ %s\x1b[0m\n", e.Detail)
+		case "compact":
+			fmt.Fprintf(os.Stderr, "  \x1b[35m⇣ compacted: %s\x1b[0m\n", e.Detail)
+		default:
+			fmt.Fprintf(os.Stderr, "  \x1b[2m%s %s%s\x1b[0m\n", e.Kind, e.Detail, p)
+		}
+	}
+	a, _, err := newAgent(ctx, o, s, url, events)
+	if err != nil {
+		return err
+	}
+	procs, _ := lib.Load(o.library)
+	fmt.Fprintf(os.Stderr, "dbox: ready. library: %d procedures in %s\n  trace: %s\n  /diff /apply [path] /discard [path] /library /why /context /compact /reset /exit\n", len(procs), o.library, s.Tr.Path())
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 1<<20), 1<<20)
+	for fmt.Fprint(os.Stderr, "\n> "); in.Scan(); fmt.Fprint(os.Stderr, "\n> ") {
+		line := strings.TrimSpace(in.Text())
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "/") {
+			if done := slash(ctx, s, a, o.library, line); done {
+				return nil
+			}
+			continue
+		}
+		t := time.Now()
+		reply, err := a.Turn(ctx, line)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			continue
+		}
+		fmt.Printf("%s\n", reply)
+		fmt.Fprintf(os.Stderr, "  \x1b[2m[%v]\x1b[0m\n", time.Since(t).Round(time.Millisecond))
+	}
+	return nil
+}
+
+func slash(ctx context.Context, s *session, a *agent.Agent, library, line string) bool {
 	f := strings.Fields(line)
 	switch f[0] {
 	case "/exit", "/quit":
@@ -243,82 +288,79 @@ func slash(ctx context.Context, s *stack, a *agent.Agent, line string) bool {
 		}
 	case "/reset":
 		a.Reset()
-	case "/node":
-		for _, ref := range f[1:] {
-			name, ver, _ := strings.Cut(ref, "@")
-			if _, err := s.T.Node(ref); err != nil {
-				if _, err2 := s.T.LLM(ref); err2 != nil {
-					fmt.Println(err)
-					continue
-				}
-			}
-			a.Versions[name] = ver
-			fmt.Printf("using %s@%s\n", name, ver)
+	case "/context":
+		used, w := a.Usage(ctx)
+		fmt.Printf("context: ~%d of %d tokens (%.0f%%)\n", used, w, 100*float64(used)/float64(w))
+		if sm := a.Summary(); sm != "" {
+			fmt.Printf("summary of the earlier session:\n%s\n", sm)
 		}
-	case "/reload":
-		t, err := tmpl.Load(templatesDir())
-		if err != nil {
-			fmt.Println(err)
+	case "/compact":
+		if err := a.Compact(ctx); err != nil {
+			fmt.Println("error:", err)
 			break
 		}
-		fl, err := t.Flow(a.Flow.Flow)
-		if err != nil {
-			fmt.Println(err)
-			break
-		}
-		s.T, a.T, a.Flow = t, t, fl
-		fmt.Println("templates reloaded")
+		used, w := a.Usage(ctx)
+		fmt.Printf("compacted: ~%d of %d tokens\n", used, w)
+	case "/library":
+		fmt.Print(libraryText(library, a.Trust))
 	case "/why":
-		for _, r := range s.Tr.Current() {
-			switch r.Kind {
-			case trace.KindNode:
-				fmt.Printf("%-28s %-24s %4d tok %6.1fms  %s\n", r.Node, r.Role, r.Tokens, r.MS, summarize(r.Outcomes))
-			case trace.KindLLM:
-				fmt.Printf("%-28s %-24s %4d gen %6.1fms  %q\n", r.Template, "llm", r.GenTokens, r.MS, r.Text)
-			case trace.KindHandoff:
-				h := r.Handoff
-				fmt.Printf("  handoff %s %s %s resolved=%v copied=%d %.2f->%.2f\n", h.Mode, h.Where, h.Reason, h.Resolved, h.CopiedFromLLM, h.BeforeProb, h.AfterProb)
-			case trace.KindStep:
-				fmt.Printf("  step %s [%s] %q prov=%s\n", r.Action, r.Snippet, r.Text, provString(r.Prov))
-			}
-		}
-	case "/trace":
-		enc := json.NewEncoder(os.Stdout)
-		for _, r := range s.Tr.Current() {
-			r.Prompt = ""
-			enc.Encode(r)
-		}
+		fmt.Print(whyText(s))
 	default:
 		fmt.Println("unknown command", f[0])
 	}
 	return false
 }
 
-func summarize(o any) string {
-	b, _ := json.Marshal(o)
-	var m map[string]tmpl.Outcome
-	json.Unmarshal(b, &m)
-	var parts []string
-	for k, v := range m {
-		val := fmt.Sprint(v.Value)
-		if len(val) > 40 {
-			val = val[:40] + "…"
-		}
-		if v.Type == "noul" {
-			val = ""
-		}
-		parts = append(parts, fmt.Sprintf("%s=%s %s %.2f", k, v.Outcome, val, v.Prob))
+func firstN(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > n {
+		s = s[:n] + "…"
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, "; ")
+	return s
 }
 
-func provString(p []trace.Prov) string {
-	var parts []string
-	for _, x := range p {
-		if x.Chars > 0 {
-			parts = append(parts, fmt.Sprintf("%s:%d", x.Source, x.Chars))
+// libraryText lists the library's procedures with their counts and trust.
+func libraryText(library string, trust int) string {
+	procs, err := lib.Load(library)
+	if err != nil {
+		return "error: " + err.Error() + "\n"
+	}
+	if len(procs) == 0 {
+		return "(no procedures yet)\n"
+	}
+	var b strings.Builder
+	for _, p := range procs {
+		state := "trusted"
+		switch {
+		case p.Author == "seed":
+			state = "seed"
+		case trust > 0 && p.Stats.Checked < trust:
+			state = fmt.Sprintf("checking %d/%d", p.Stats.Checked, trust)
+		}
+		fmt.Fprintf(&b, "%-24s %-4s %-12s used %d, wrong %d, handed off %d\n", p.Name, p.Version, state, p.Stats.Uses, p.Stats.Wrong, p.Stats.Handoffs)
+	}
+	return b.String()
+}
+
+// whyText is what the last turn did: decisions, LLM calls, steps, learning.
+func whyText(s *session) string {
+	var b strings.Builder
+	for _, r := range s.Tr.Current() {
+		switch r.Kind {
+		case trace.KindNode:
+			fmt.Fprintf(&b, "  d1   %-36s %6.1fms\n", r.Role, r.MS)
+		case trace.KindLLM:
+			fmt.Fprintf(&b, "  llm  %-36s %6.1fms  %s\n", r.Template, r.MS, firstN(r.Text, 100))
+		case trace.KindHandoff:
+			fmt.Fprintf(&b, "  handoff %s: %s\n", r.Handoff.Where, r.Outcome)
+		case trace.KindStep:
+			fmt.Fprintf(&b, "  step %s %s\n", r.Action, firstN(r.Text, 100))
+		case agent.KindAuthor:
+			fmt.Fprintf(&b, "  learn %s\n", r.Outcome)
 		}
 	}
-	return strings.Join(parts, ",")
+	if b.Len() == 0 {
+		return "(nothing yet)\n"
+	}
+	return b.String()
 }
