@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xen0bit/dbox/internal/agent"
+	"github.com/xen0bit/dbox/internal/cache"
 	"github.com/xen0bit/dbox/internal/eval"
 	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
@@ -74,6 +75,8 @@ func init() {
 
 func evalRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("eval run", flag.ExitOnError)
+	force := fs.Float64("force", 0.8, "cache: start the step as a decision call when d1 gives an offer at least this relevance (0: never)")
+	examples := fs.Bool("examples", true, "cache: start the conversation with the fixed example of offers being taken")
 	name := fs.String("name", "", "run name (default: timestamp)")
 	note := fs.String("note", "", "what this run tests")
 	bench := fs.String("bench", "bench", "bench directory")
@@ -81,16 +84,11 @@ func evalRun(ctx context.Context, args []string) error {
 	llmURL := fs.String("llm-url", "", "the LLM: a running OpenAI-compatible server (default: start llama-server with --llm-model)")
 	llmModel := fs.String("llm-model", "", "GGUF to start llama-server with when no --llm-url")
 	loopThink := fs.String("loop-think", "", "reasoning effort for the LLM loop (e.g. medium); empty: thinking off")
-	authorURL := fs.String("author-url", "", "the author LLM (default: the LLM)")
-	authorThink := fs.String("author-think", "", "reasoning effort for authoring calls (author, judge, gates)")
-	arch := fs.String("arch", "lib", "lib: library + d1 first, the LLM when d1 cannot; loop: the LLM alone")
-	libSeed := fs.String("lib-seed", "", "start the run's library as a copy of this directory")
-	learn := fs.Bool("learn", true, "lib: let the LLM add and fix procedures")
-	steps := fs.Int("steps", 12, "LLM loop step limit")
+	arch := fs.String("arch", "cache", "cache: the LLM with d1's suggestions from the library; loop: the LLM alone")
+	libSeed := fs.String("lib-seed", "", "cache: start the run's library as a copy of this directory")
+	learn := fs.Bool("learn", true, "cache: add the run's tool calls to the library")
+	steps := fs.Int("steps", 12, "LLM loop step limit (-1: no limit)")
 	seed := fs.Int("seed", 0, "LLM sampling seed")
-	attempts := fs.Int("attempts", 3, "author attempts per procedure")
-	trust := fs.Int("trust", 0, "lib: results checked right (by the LLM, against the project) before a procedure serves unchecked; 0: unchecked from the start")
-	spot := fs.Int("spot", 0, "lib: with --trust, check every Nth result of a trusted procedure anyway; 0: never")
 	fs.Parse(args)
 	tasks, err := eval.LoadTasks(*bench, fs.Args())
 	if err != nil {
@@ -123,35 +121,38 @@ func evalRun(ctx context.Context, args []string) error {
 		url = s.URL
 	}
 	cfg := agent.Config{D: d, LLM: &llm.Client{URL: url, HTTP: &http.Client{}, Think: *loopThink},
-		Steps: *steps, Seed: *seed, Attempts: *attempts, Trust: *trust, Spot: *spot, Learn: *learn, Seeds: filepath.Join(templatesDir(), "library")}
-	if *authorURL != "" || *authorThink != "" {
-		u := *authorURL
-		if u == "" {
-			u = url
-		}
-		cfg.Author = &llm.Client{URL: u, HTTP: &http.Client{}, Think: *authorThink}
-	}
+		Steps: *steps, Seed: *seed, Learn: *learn, Force: *force, Examples: *examples, Policy: true}
 	switch *arch {
-	case "lib":
-		cfg.Library = filepath.Join(out, "library")
+	case "cache":
+		lib := filepath.Join(out, "library")
 		if *libSeed != "" {
-			if err := copyTree(*libSeed, cfg.Library); err != nil {
+			if err := copyTree(*libSeed, lib); err != nil {
 				return err
 			}
 		}
-		if err := os.MkdirAll(cfg.Library, 0o755); err != nil {
+		if err := os.MkdirAll(lib, 0o755); err != nil {
 			return err
 		}
+		seed := ""
+		if _, err := os.Stat(seedPath()); err == nil {
+			seed = seedPath()
+		}
+		db, err := cache.Open(filepath.Join(lib, "library.db"), seed)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		cfg.Cache = db
 	case "loop":
 	default:
-		return fmt.Errorf("unknown --arch %q (lib, loop)", *arch)
+		return fmt.Errorf("unknown --arch %q (cache, loop)", *arch)
 	}
 	wasm, err := sandbox.FindWasm()
 	if err != nil {
 		return err
 	}
 	meta := eval.Meta{Decide: *decider, LLMModel: *llmModel + *llmURL, Name: *name, Started: time.Now(), LLM: true, Tasks: len(tasks), Note: *note,
-		Arch: fmt.Sprintf("%s seed=%s learn=%v steps=%d attempts=%d trust=%d spot=%d loop-think=%s author-url=%s author-think=%s", *arch, *libSeed, *learn, *steps, *attempts, *trust, *spot, *loopThink, *authorURL, *authorThink)}
+		Arch: fmt.Sprintf("%s seed=%s learn=%v steps=%d loop-think=%s", *arch, *libSeed, *learn, *steps, *loopThink)}
 	mb, _ := json.MarshalIndent(meta, "", "  ")
 	os.WriteFile(filepath.Join(out, "meta.json"), mb, 0o644)
 	r := &eval.Runner{Agent: cfg, BenchDir: *bench, Wasm: wasm, CacheDir: filepath.Join(cacheDir(), "wazero"), OutDir: out,

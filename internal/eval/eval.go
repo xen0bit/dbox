@@ -216,7 +216,7 @@ func Summarize(recs []trace.Record) Stats {
 // library, limits) and where the benchmark lives.
 type Runner struct {
 	BenchDir string
-	Agent    agent.Config // W and Trace are set per task; Library persists across tasks (episodic)
+	Agent    agent.Config // W and Trace are set per task; the Cache persists across tasks (episodic)
 	Wasm     string
 	CacheDir string
 	OutDir   string // runs/<name>

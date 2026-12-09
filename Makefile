@@ -24,7 +24,7 @@ LLM_MODEL ?= $(firstword $(wildcard $(HOME)/.cache/dbox/models/LFM3-1.7B*.gguf $
 CTX       ?= 0
 RUN_FLAGS ?=
 
-.PHONY: all build run test test-short vet fmt tidy wasm vm-image builder-image require-docker doctor clean
+.PHONY: all build guest seed run test test-short vet fmt tidy wasm vm-image builder-image require-docker doctor clean
 
 all: build
 
@@ -36,6 +36,10 @@ build:
 run: build
 	@mkdir -p $(DIR)
 	$(BIN)/dbox chat --ctx $(CTX) $(if $(LLM_URL),--llm-url $(LLM_URL)) $(if $(LLM_MODEL),--llm-model $(LLM_MODEL)) $(RUN_FLAGS) $(DIR)
+
+# the seed library (~/.cache/dbox/seed.db) from opencode databases in corpus/
+seed: build
+	$(BIN)/dbox seed $(wildcard corpus/*.db)
 
 doctor: build
 	$(BIN)/dbox doctor
@@ -65,7 +69,12 @@ require-docker:
 		exit 1; \
 	fi
 
-vm-image: require-docker
+# the guest agent, static, for the image (vm/Dockerfile copies it)
+guest:
+	@mkdir -p $(BIN)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(BIN)/smolagentd ./guest/smolagentd
+
+vm-image: require-docker guest
 	docker build -f vm/Dockerfile -t $(VM_IMAGE) .
 
 builder-image: require-docker

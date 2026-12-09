@@ -380,3 +380,220 @@ for author: recorded (3+ examples, 2+ nodes, request literals, literal braces). 
 still counts the authoring failure, so the LLM does not retry authoring that kind at full
 cost. Live (LFM3): fibonacci recorded, reworded request served by d1 + check (1/3), primes
 request rejected by that gate (0.03) and recorded on its own.
+
+## 2026-12-03 — new direction: the LLM drives, d1 is a tool-call cache
+d1 serving requests alone (with trust checks) was less effective than hoped. Now the LLM
+always drives a normal chat with opencode-style tools (bash, read, edit, write; bash is real
+bash in the sandbox: vm image rebuilt, smolagentd built on the host, `.dockerignore` keeps the
+corpus out of the build context). d1 offers the next tool calls from a SQLite library as a
+`<fast_decisions>` block; the LLM takes one with `decision(id)` or `decision(id, old, new)`.
+The procedure system (internal/lib, authoring, budget, record, replay, verify, trust) is
+removed. The B13 trust runs (paused entry above) are moot.
+
+Library (`internal/cache`): calls are generalized into templates (programs, subcommands,
+flags and operators literal; values become typed holes ⟨path⟩ ⟨arg⟩ ⟨str⟩ ⟨num⟩ ⟨url⟩
+⟨hash⟩ ⟨script⟩), with a family (git diff, python3 -m pytest, read .go), transition counts
+(edge), bash descriptions (note) and requests→first call (FTS5). Seed from the opencode
+corpus (`dbox seed corpus/*.db`, 1m52s): 24,875 sessions (one in ten held out), 642k calls →
+93k templates, 15k kept (seen 2+), 22 MB at ~/.cache/dbox/seed.db. The seed keeps no concrete
+arguments; a project library keeps its own calls (instance).
+
+Offline eval (`dbox cache eval`, held-out sessions replayed, each project's library learning
+as it goes; code narrows, d1 ranks):
+- v1 (security agents), 200 sessions, 4,010 bash/read calls: template among 12 candidates
+  79.8%; exact call among the concrete calls 12.8% (one value off 57.5%); 3.7 ms code/step.
+  read 22% exact; rg searches 0.9% (the pattern is new each time); repeated commands high
+  (secstate validate 88%, go build 46%).
+- v2 (general), 200 sessions, 24,397 calls: template 48%, exact 4.1%; python3 heredoc
+  scripts are a third of all calls (0.5%); read 97.5% template / 12.5% exact.
+- d1 ranking (v1, 60 sessions, 300 steps, 14.6 options): 68 ms per step; top3 16.3% of calls
+  (the concrete ceiling was 18.9%: d1 puts 86% of reachable hits in its top 3); top1 only 3%.
+  The bundled "is any option next?" noul is useless (passes 98%): gating will come from the
+  per-template taken/shown counts learned live.
+So the cache serves the repetitive part of the work (repeated commands, reads of files named
+in outputs) at ~75 ms per step, far inside an LLM step; exploratory searches and one-off
+scripts stay with the LLM. Intent categories (plan phase 3) are deferred: code narrowing
+already brings d1 to ~15 options.
+
+First live runs (LFM3, plain chat on the pyproj fixture, 5 requests: run the tests ×3, show
+parser, list src/inventory; fresh project library over the seed). Run 1 showed junk fills (a
+file after `cd`, paths in rg pattern holes); fixed (holes take only values of their own type,
+a value fills one hole, `cd` takes directories, diff a/ b/ prefixes stripped). Run 2: offers
+were sensible by the last turn (`python -m unittest discover -s tests -v` offered as #20, top
+pick, 0.92), but LFM3 never called `decision`: it wrote the offered call out itself (counted
+as taken). So with a 1.7B LLM the cache saves no generation yet; whether a bigger LLM (Bonsai)
+uses `decision`, or whether the offer needs to be phrased differently, is the next question.
+
+Why LFM3 ignores `decision`: a one-step probe (`internal/agent/probe_decision_test.go`,
+DBOX_PROBE=1; 6 states where offer 1 is the right next call, 2 where none fits; 4 seeds,
+temperature 0.7). Offer taken with decision / written out by hand, of 24:
+- current prompt 0/20; stronger system prompt 0/19; hint under the block 0/19; stronger tool
+  description listed first 0/20; all of these 0/20; a text example in the system prompt 0/20.
+- decision as the only tool: 19 taken (reads the block fine; 6/8 misuse when none fits).
+- a fixed example exchange (two earlier turns that took offers) at the start of the
+  conversation: 3/13; with the stronger tool too: 5/11, none misused. Mostly at turn start;
+  after a tool result it still writes the call. Side effect: more tool calls on a pure chat
+  question.
+So the tool works mechanically, but LFM3's trained preference for bash/read beats wording.
+
+## 2026-12-03 — offers only where they save output (no reads; status commands, edits)
+Reads are cheap for the LLM to write and their output cannot be cached, so they are no
+longer offered. Offers are now bash commands (from the template graph) plus:
+- **edits** from this project's earlier edits, offered only when they apply to the file as it
+  is now (code reads the file host-side, no VM): its oldString present → the same edit
+  again; its newString present → a revision, offered with the new text unchanged, which
+  `decision(id, old, new)` changes (for an edit the change applies to the new text, else to
+  the file name). `internal/cache/edits.go`; agent test revises `pool_size = 50` to 75.
+- **recall**: this project's earlier commands whose values the moment names (an id, file or
+  symbol in the request, the last output or the last calls), wherever they sit in the graph.
+
+`dbox cache eval -warm` now lets each project's earlier sessions (ids are time-ordered)
+teach its library before a held-out session is scored, as for a returning user; and reports
+the ceiling, the share of bash calls made before in the same project.
+- v1, 200 sessions, 2,000 bash calls: made before 18.2% (cold, held-out sessions only:
+  6.7%); exact among offered candidates 4.4% → 7.1% with recall 8. Most remaining repeats
+  are searches (opencode grep/glob as rg). Status commands were already caught
+  (secstate validate 88%, go build 46%), but are a small share of the corpus's bash.
+- v2, 100 sessions, 12,515 bash calls (cold): made before 0.6%. v2's bash is one-off
+  python scripts, `export …`, `kill <pid>`: nothing to cache.
+- d1 over the merged list (v1 warm, 100 sessions, 400 steps, 21 options): top1 3% → 11%,
+  top3 13%, 82 ms per step.
+
+LFM3 probe with the new offer kinds (bash status commands, edit re-apply/revise): still 0/24
+taken with decision under the current prompt (2/24 with the example exchange). It writes
+the offered call out (11/24), merges several offers into one command (`git status && git
+log … && ls -la`), and writes the revised edit itself (3/4 correct). Scoping changes what is
+worth offering, not how LFM3 responds to an offer.
+
+## 2026-12-03 — forced decision starts and history rewriting (LFM3 takes offers)
+Two ways to get a small LLM to take offers, both keeping the prompt cache:
+- **Forced start** (`Config.Force`, chat `--force 0.5`): when d1 gives an offer at least that
+  probability, the step's reply is started as a decision call (llama-server
+  `continue_final_message`; the call's opening and closing text are read from the model's own
+  template through /apply-template, `llm.Client.CallPrefix`), stopped at the call's end. The
+  LLM only writes the number (7 tokens), or 0 to pass, and then the free step runs. The prompt
+  is unchanged, so both requests hit the cache.
+- **History rewrite**: a call the LLM writes that an offer of this turn makes (as offered, or
+  with one span changed: a value in a command, an edit's new text) is kept in the history as
+  that decision call, as if the LLM had made it. Plus a fixed example exchange after the
+  system prompt (`Config.Examples`, offers taken as-is, with a change, and passed with 0).
+
+Probe (8 states, 4 seeds; right offer taken of 24 / misused when none fits of 8):
+current 0/0; examples alone 1/0; forced 6/2; forced + examples 11/2 (the probe forces every
+state; the agent forces only when d1's top offer is likely).
+
+Live (LFM3, pyproj, 7 requests incl. MAX_ITEMS 200 → 300 → 100):
+- First run: forcing looped (the same rg and an unchanged revision taken ~16 times). Fixed:
+  a call made this turn is not offered again unless a file changed since; a revision taken
+  unchanged counts as a pass. Edits revised against an offer that had dropped out of the
+  latest block were missed: decision and the rewrite now take any offer of the turn
+  (numbers are unique).
+- Final run: 11 of 17 tool calls were decisions (8 bash, 3 edits: both MAX_ITEMS revisions
+  kept as `decision(id, "200", "300")` and `(id, "300", "100")`); 6 forced takes at 7 tokens
+  each, 5 rewrites (the LLM wrote those in full; their value is the example they leave); 6
+  forced passes cost 42 tokens in all.
+
+## 2026-12-03 — the user's `make run`: forcing made it awful; fixed by reviewing traces call by call
+The user's session (empty scratch folder; "What does your system prompt say?", "Hello!",
+"list the folders in the root /", "ls -la /"): forced `ls -R`/`ls` on chat messages, a
+failing `rg --files -g /` taken ~20 times until esc, offers like `rg -n
+--break-system-packages`, and the junk learned (`ls -R` ×9, "Hello!" → `ls -R`). My uptake
+numbers had hidden all of it. Causes and fixes:
+- The force gate was d1's top choice probability: 1.0 whenever there is one option. Now each
+  offer gets a d1 relevance noul ("Is this tool call a step toward what the user asks for in
+  `request`?", the call named in the question; a revision offer is asked as "change X to a new
+  value"); shown at ≥0.3, forced at ≥0.8. Probe: 23/27 right side of 0.5 (greetings, questions
+  about the assistant 0.01-0.08; revisions 0.92-0.96; held-out 6/6). Weak: which directory
+  (`ls -R` for "root /" 0.97) and calls already made (code handles those).
+- Code check for forcing: if the request names a path, file, quoted string or identifier, the
+  forced offer must contain one (`ls -la` is never forced for "ls -la /"; shown, the LLM can
+  change it).
+- Failed calls (and "command not found" behind a pipe) are never offered again in the turn;
+  no forcing right after a failed step; forced takes are neither learned nor counted taken.
+- Offers are only calls this project made (and its edits); seed templates rank them but no
+  longer generate calls from context values (a guessed `mkdir -p 'ls -R'` had been taken and
+  created a folder). `cache eval -guess` keeps the old behaviour for offline comparison.
+- The rewrite never turns a call the LLM already made this turn into a decision (it made
+  LFM3's own `ls -R` loop look chosen); a third identical call gets a one-line note.
+Replays reviewed call by call: no offers on chat turns, no loops, no junk; the MAX_ITEMS
+revisions kept as decision(id, "200", "300") / ("300", "100") and the file ends right. LFM3's
+own errors remain (running `go test` in a Python project, listing the current folder for
+"root", inventing its system prompt). Cost of the safety: forced takes rarely fire now (0 in
+these replays); the cache mostly shows and rewrites, which saves no generation yet.
+
+## 2026-12-03 — second user session (HTTP boilerplate): malformed calls, a forced background server
+Trace 20261203-170631, end: LFM3 began a long call as prose ("Let me fix ... ```bash cat >
+boilerplate.py << 'EOF' ...") and finished it in its tool-call markup (`</parameter>
+<parameter=description>...</function></tool_call>`) without opening it; the server could not
+parse it, so ~650 tokens of half-call became the turn's reply (turns 10 and 11). Now
+recovered (`internal/agent/recover.go`): the unopened first argument is the fenced block, the
+rest from the markup, the tool from the argument names; both real replies recover to the
+full heredoc command.
+The cache had also forced `cd / && python3 boilerplate.py 8000 &` twice (after the user had
+said no backgrounding): a background command exits 0 even when the program fails at once,
+so it had been learned as a success. Now: background (`… &`, nohup) and multi-line commands
+are never learned or offered; forcing needs a routine call (succeeded 2+ times in the
+project); an offer passed over 3 times in a turn is dropped for the turn.
+LFM3 also looped 30+ times on the same background command (its own calls): the same call with
+the same output a 4th time now ends the turn with a short note to the user.
+Replays of turns 8–11 after these fixes (r3, r4):
+- With background commands allowed, each `python3 main.py &` hung for the sandbox's 2-minute timeout, because the
+  output pipe stays open. The bash tool now refuses them at once (`tools.Backgrounds`) and names `timeout N` as the
+  way to try a server. LFM3 moved to `timeout 4 … ; echo "exit: $?"` on its own after a few refusals.
+- The loop breaker keyed on the arguments, description included, so a reworded description slipped past it. It now
+  keys on the command. In r4 it ended two turns ("stuck") instead of 40-step runs.
+- The cache did amplify LFM3's own loops. `…; echo "exit: $?"` exits 0, so it was learned, then offered and taken
+  again across turns with the same output ("exit: 124"). Now a call that gave the same output twice in the session is
+  not offered again.
+- Not fixed: LFM3 itself never wrote a working test for the kit (an empty folder at the end). That is model capability,
+  not the cache.
+
+## 2026-12-03 — OpenCode v2 prompt, offer scope, turn policy, edit spans
+
+**Prompt and tools.** Replaced the one-paragraph system prompt with an adaptation of OpenCode v2's Build prompt
+(cloned `sst/opencode`; `packages/core/src/session/runner/prompt/system.txt` plus the per-tool guidance in
+`session/system-prompt.ts`). It states the Linux sandbox, `/work`, that every call really runs, one call per step,
+that the project's own tests are the source of truth, and "do only what the request asks". The `bash` description now
+states the sandbox, background refusal and `timeout N`. This fixed the first-turn `go test` in a Python project:
+the no-cache pyproj run now reads the tree and uses `python -m unittest`/`pytest`.
+
+**Flags for A/B.** `chat --no-cache` (LLM alone, no examples), `--seed`, and `--no-policy` (code classification only).
+
+**Offer scope.** `cache.Offerable`: only status, build, test, lint and verification families are offered:
+`git status/diff/log/show`, `go test/build/vet`, `pytest`/`unittest`/`py_compile`, `make`, `npm`/`yarn`/`pnpm`,
+`cargo`, `ruff`/`mypy`/`eslint`/`tsc`, `secstate validate/sync`, container status. `ls`, `cat`, `rg`, `grep`, `find`,
+`python3 -c`, `export`, `curl` and other exploration or one-off commands are not offered. The polluted scratch library
+had offered `ls -R` at 0.97-0.99 and the model took it; after the whitelist the same session offered no `ls`/`rg` at all.
+
+**Turn policy.** Code classifies each request as `answer`, `inspect`, `run` or `change`; an ambiguous request gets one
+d1 choice over the four, with a 0.6 confidence floor (the live "Continue" scored `answer` 0.52 and correctly fell back
+to the code default, `change`). `answer` is one LLM call with no tools and no decision model, so a greeting cannot
+trigger an offer. `inspect`/`run` are read-only with a 12-step budget; `change` is the full loop.
+
+**Read-only turns are not vetoed per call.** A read-only turn that tries to edit is stopped with a deterministic
+report of the last real result, never an invitation to retry. The earlier per-call veto caused a 37-step, 201 s flail
+on "run the tests and tell me which test fails" (p12). With the hard stop, the same turn stops in 4 steps and reports
+the unittest failure (`test_count_items ... FAILED (failures=1)`). The model still tries to fix in some read-only turns
+(p15/p17); the guard catches it, and the report is truthful because it is built from the tool output rather than a
+model summary (a model summary after a blocked edit claimed the edit had been made).
+
+**Edit spans.** `cache.Spans` offers the line of the file just read when the request names a number or quoted value
+(code finds the candidate lines from the request's words; d1 chooses if there is more than one). The offer is
+`oldString == newString`, so `decision(id, old, new)` changes only the value, and the template is created on demand
+(`DB.EditTemplate`). Live: the `MAX_ITEMS = 100` line was offered at 0.98; the model wrote the edit and the history
+rewrite kept it as `decision(8,"100","300")`; the edit applied. LFM3 still writes the full edit, so this does not save
+generation yet — forced revisions are the next step.
+
+**Learning.** A turn that ends `stuck` or `step_limit` is unlearned: the instance, template seen count and edge are
+decremented or deleted (`DB.Unlearn`). `a.same` now clears when a call's output changes, instead of suppressing the
+call for the rest of the session.
+
+**Live A/B on pyproj, same prompt and seed.** p9b no cache: 31 LLM calls, 1,870 generated tokens, 26 steps, 103 s;
+p9b over-fixed a test it was only asked to report. p10 cache + examples: 20 calls, 1,077 tokens, 15 steps, 61 s, same
+final code, and it reported before fixing. p11 cache with `--no-examples`: 31 calls, 1,750 tokens, 26 steps, 85 s and
+over-fixed; keep the fixed examples. p10's d1 cost was 32 calls / 1.7 s against 5.5 s of LLM time; the win was fewer
+steps and calls, not shorter commands.
+
+**Open.** Forced revisions (prefill the new value) to turn the span into saved tokens; a return-visit A/B that measures
+pass, tokens, wall and refused/blocked steps; a first-visit project-type hint; the d1 policy is weak on "Continue"
+(0.52); the model still prefixes `cd /work`. All tests pass (`DBOX_WASM=… go test ./...`).

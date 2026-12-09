@@ -17,34 +17,15 @@ import (
 	"github.com/charmbracelet/x/term"
 
 	"github.com/xen0bit/dbox/internal/agent"
+	"github.com/xen0bit/dbox/internal/cache"
 	"github.com/xen0bit/dbox/internal/decide"
-	"github.com/xen0bit/dbox/internal/lib"
 	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
 	"github.com/xen0bit/dbox/internal/trace"
 )
 
-// templatesDir finds templates/ (the seed library): $DBOX_TEMPLATES,
-// ./templates, next to the binary.
-func templatesDir() string {
-	if d := os.Getenv("DBOX_TEMPLATES"); d != "" {
-		return d
-	}
-	if st, err := os.Stat("templates/library"); err == nil && st.IsDir() {
-		return "templates"
-	}
-	if exe, err := os.Executable(); err == nil {
-		for _, d := range []string{filepath.Join(filepath.Dir(exe), "templates"), filepath.Join(filepath.Dir(exe), "..", "templates")} {
-			if st, err := os.Stat(filepath.Join(d, "library")); err == nil && st.IsDir() {
-				return d
-			}
-		}
-	}
-	return "templates"
-}
-
-// projectLibrary is the project's procedure library: per project (keyed by
-// its absolute path), outside the project folder, seeded on first use.
+// projectLibrary is the project's library directory: per project (keyed
+// by its absolute path), outside the project folder.
 func projectLibrary(dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -52,11 +33,6 @@ func projectLibrary(dir string) (string, error) {
 	}
 	h := sha256.Sum256([]byte(abs))
 	lib := filepath.Join(dataDir(), "projects", filepath.Base(abs)+"-"+hex.EncodeToString(h[:4]), "library")
-	if _, err := os.Stat(lib); os.IsNotExist(err) {
-		if err := copyTree(filepath.Join(templatesDir(), "library"), lib); err != nil {
-			return "", err
-		}
-	}
 	return lib, os.MkdirAll(lib, 0o755)
 }
 
@@ -66,9 +42,13 @@ type session struct {
 	D  *decide.D1
 	S  *llm.Server // nil when the LLM is an endpoint
 	Tr *trace.Writer
+	C  *cache.DB // the project's tool-call library
 }
 
 func (s *session) Close() {
+	if s.C != nil {
+		s.C.Close()
+	}
 	if s.W != nil {
 		s.W.Close()
 	}
@@ -82,9 +62,12 @@ func (s *session) Close() {
 
 // chatOpts are the chat command's settings.
 type chatOpts struct {
-	mount, llmURL, llmModel, think, authorThink, library string
-	llmCtx, window, trust, spot, steps                   int
-	noLearn, plain                                       bool
+	mount, llmURL, llmModel, think, library string
+	llmCtx, window, steps                   int
+	noLearn, plain, noExamples, noCache     bool
+	noPolicy                                bool
+	force                                   float64
+	seed                                    int
 }
 
 func startSession(ctx context.Context, dir, llmURL, llmModel string, llmCtx int, logf func(string, ...any)) (*session, string, error) {
@@ -147,12 +130,20 @@ func newAgent(ctx context.Context, o *chatOpts, s *session, url string, events f
 	if err := os.MkdirAll(o.library, 0o755); err != nil {
 		return nil, nil, err
 	}
+	if s.C == nil && !o.noCache {
+		seed := ""
+		if _, err := os.Stat(seedPath()); err == nil {
+			seed = seedPath()
+		}
+		db, err := cache.Open(filepath.Join(o.library, "library.db"), seed)
+		if err != nil {
+			return nil, nil, err
+		}
+		s.C = db
+	}
 	client := &llm.Client{URL: url, HTTP: &http.Client{}, Think: o.think}
 	cfg := agent.Config{D: s.D, LLM: client, W: s.W, Trace: s.Tr, Events: events,
-		Library: o.library, Learn: !o.noLearn, Context: o.window, Steps: o.steps, Trust: o.trust, Spot: o.spot, Seeds: filepath.Join(templatesDir(), "library")}
-	if o.authorThink != "" {
-		cfg.Author = &llm.Client{URL: url, HTTP: &http.Client{}, Think: o.authorThink}
-	}
+		Cache: s.C, Learn: !o.noLearn && !o.noCache, Context: o.window, Steps: o.steps, Force: o.force, Examples: !o.noExamples && !o.noCache, Seed: o.seed, Policy: !o.noPolicy}
 	a := agent.New(cfg)
 	a.SetFiles(agent.ListFiles(ctx, s.W, 400))
 	return a, client, nil
@@ -166,14 +157,16 @@ func init() {
 		fs.StringVar(&o.llmURL, "llm-url", "", "the LLM: an OpenAI-compatible endpoint (default: start llama-server with --llm-model)")
 		fs.StringVar(&o.llmModel, "llm-model", "", "GGUF to start llama-server with when no --llm-url")
 		fs.StringVar(&o.think, "think", "", "reasoning effort for the LLM's loop (e.g. medium); empty: off")
-		fs.StringVar(&o.authorThink, "author-think", "", "reasoning effort when the LLM writes procedures")
-		fs.StringVar(&o.library, "library", "", "procedure library (default: per project under the data dir)")
+		fs.StringVar(&o.library, "library", "", "the project's library directory (default: per project under the data dir)")
 		fs.IntVar(&o.llmCtx, "ctx", 65536, "context window of the llama-server dbox starts when there is no --llm-url (65536: the most that keeps Bonsai 27B and d1 both on a 16 GB GPU); 0: the model's full trained context, partly on the CPU")
 		fs.IntVar(&o.window, "context", 0, "the LLM's context window in tokens (default: what the endpoint reports)")
-		fs.BoolVar(&o.noLearn, "no-learn", false, "use the library but do not add to it")
-		fs.IntVar(&o.steps, "steps", 40, "the LLM's tool calls per request, at most")
-		fs.IntVar(&o.trust, "trust", 3, "results the LLM checks right before a procedure serves unchecked; 0: unchecked from the start")
-		fs.IntVar(&o.spot, "spot", 5, "check every Nth result of a trusted procedure anyway; 0: never")
+		fs.BoolVar(&o.noLearn, "no-learn", false, "use the library's suggestions but do not add this session's calls to it")
+		fs.BoolVar(&o.noCache, "no-cache", false, "no tool-call cache and no offers (the LLM alone)")
+		fs.BoolVar(&o.noPolicy, "no-policy", false, "classify the request with code only, never d1")
+		fs.Float64Var(&o.force, "force", 0.8, "start the LLM's step as a decision call when d1 gives an offer at least this relevance (0: never)")
+		fs.BoolVar(&o.noExamples, "no-examples", false, "leave out the fixed example of offers being taken at the start of the conversation")
+		fs.IntVar(&o.seed, "seed", 0, "LLM sampling seed (0: the server's default)")
+		fs.IntVar(&o.steps, "steps", 40, "LLM steps per request, at most; -1: no limit (the loop breaker still stops repeats)")
 		fs.BoolVar(&o.plain, "plain", false, "line-by-line REPL instead of the full-screen UI (the default when stdin or stdout is not a terminal)")
 		fs.Parse(args)
 		if o.mount == "" && fs.NArg() > 0 {
@@ -207,7 +200,7 @@ func runPlain(ctx context.Context, o *chatOpts) error {
 		switch e.Kind {
 		case "delta", "llm", "llm_done", "reply", "done", "out":
 		case "tool":
-			if e.Tool == "run" {
+			if e.Tool == "bash" {
 				fmt.Fprintf(os.Stderr, "  \x1b[36m%s $ %s\x1b[0m\n", e.Src, e.Detail)
 			} else {
 				fmt.Fprintf(os.Stderr, "  \x1b[2m%s %s %s\x1b[0m\n", e.Src, e.Tool, e.Detail)
@@ -226,8 +219,7 @@ func runPlain(ctx context.Context, o *chatOpts) error {
 	if err != nil {
 		return err
 	}
-	procs, _ := lib.Load(o.library)
-	fmt.Fprintf(os.Stderr, "dbox: ready. library: %d procedures in %s\n  trace: %s\n  /diff /apply [path] /discard [path] /library /why /context /compact /reset /exit\n", len(procs), o.library, s.Tr.Path())
+	fmt.Fprintf(os.Stderr, "dbox: ready. %s  trace: %s\n  /diff /apply [path] /discard [path] /library /why /context /compact /reset /exit\n", libraryText(s.C), s.Tr.Path())
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 1<<20), 1<<20)
 	for fmt.Fprint(os.Stderr, "\n> "); in.Scan(); fmt.Fprint(os.Stderr, "\n> ") {
@@ -302,7 +294,7 @@ func slash(ctx context.Context, s *session, a *agent.Agent, library, line string
 		used, w := a.Usage(ctx)
 		fmt.Printf("compacted: ~%d of %d tokens\n", used, w)
 	case "/library":
-		fmt.Print(libraryText(library, a.Trust))
+		fmt.Print(libraryText(s.C))
 	case "/why":
 		fmt.Print(whyText(s))
 	default:
@@ -319,30 +311,41 @@ func firstN(s string, n int) string {
 	return s
 }
 
-// libraryText lists the library's procedures with their counts and trust.
-func libraryText(library string, trust int) string {
-	procs, err := lib.Load(library)
-	if err != nil {
-		return "error: " + err.Error() + "\n"
+// libraryCount is how many call templates the project's library knows.
+func libraryCount(c *cache.DB) int {
+	if c == nil {
+		return 0
 	}
-	if len(procs) == 0 {
-		return "(no procedures yet)\n"
+	own, _ := c.Count(context.Background())
+	return own
+}
+
+// libraryText describes the library: its size and the project's most used
+// templates, with how often d1's offers of them were taken.
+func libraryText(c *cache.DB) string {
+	if c == nil {
+		return "(no library)\n"
 	}
+	ctx := context.Background()
+	own, seed := c.Count(ctx)
 	var b strings.Builder
-	for _, p := range procs {
-		state := "trusted"
-		switch {
-		case p.Author == "seed":
-			state = "seed"
-		case trust > 0 && p.Stats.Checked < trust:
-			state = fmt.Sprintf("checking %d/%d", p.Stats.Checked, trust)
+	fmt.Fprintf(&b, "library: %d call templates from this project, %d in the seed\n", own, seed)
+	rows, err := c.SQL().QueryContext(ctx, `SELECT tool, shape, seen, shown, taken, edited FROM template ORDER BY seen DESC, last_used DESC LIMIT 20`)
+	if err != nil {
+		return b.String() + "error: " + err.Error() + "\n"
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tool, shape string
+		var seen, shown, taken, edited int
+		if rows.Scan(&tool, &shape, &seen, &shown, &taken, &edited) == nil {
+			fmt.Fprintf(&b, "  %4d× %-6s %-60s offered %d, taken %d, changed %d\n", seen, tool, firstN(shape, 60), shown, taken, edited)
 		}
-		fmt.Fprintf(&b, "%-24s %-4s %-12s used %d, wrong %d, handed off %d\n", p.Name, p.Version, state, p.Stats.Uses, p.Stats.Wrong, p.Stats.Handoffs)
 	}
 	return b.String()
 }
 
-// whyText is what the last turn did: decisions, LLM calls, steps, learning.
+// whyText is what the last turn did: decisions, LLM calls, steps.
 func whyText(s *session) string {
 	var b strings.Builder
 	for _, r := range s.Tr.Current() {
@@ -351,12 +354,8 @@ func whyText(s *session) string {
 			fmt.Fprintf(&b, "  d1   %-36s %6.1fms\n", r.Role, r.MS)
 		case trace.KindLLM:
 			fmt.Fprintf(&b, "  llm  %-36s %6.1fms  %s\n", r.Template, r.MS, firstN(r.Text, 100))
-		case trace.KindHandoff:
-			fmt.Fprintf(&b, "  handoff %s: %s\n", r.Handoff.Where, r.Outcome)
 		case trace.KindStep:
 			fmt.Fprintf(&b, "  step %s %s\n", r.Action, firstN(r.Text, 100))
-		case agent.KindAuthor:
-			fmt.Fprintf(&b, "  learn %s\n", r.Outcome)
 		}
 	}
 	if b.Len() == 0 {

@@ -4,121 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
+	"github.com/xen0bit/dbox/internal/cache"
 	"github.com/xen0bit/dbox/internal/decide"
-	"github.com/xen0bit/dbox/internal/lib"
 	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
+	"github.com/xen0bit/dbox/internal/tools"
 )
-
-// fakeD1 answers by word overlap with the request: a choice picks the option
-// sharing the most words, a noul says yes unless no(question, request), a
-// span copies the last number in the request.
-type fakeD1 struct {
-	no func(question, request string) bool
-}
-
-var numRe = regexp.MustCompile(`[0-9]+`)
-
-func words(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	})
-}
-
-func (f fakeD1) Ask(_ context.Context, state any, qs map[string]any) (*decide.Answers, error) {
-	st := state.(map[string]any)
-	req, _ := st["request"].(string)
-	lreq := strings.ToLower(req)
-	out := map[string]any{}
-	for id, q := range qs {
-		m := q.(map[string]any)
-		text, _ := m["instructions"].(string)
-		switch m["type"] {
-		case "choice":
-			ps := map[string]any{}
-			best, bs := "", -1
-			for k := range m["criteria"].(map[string]any) {
-				ps[k] = 0.0
-				s := 0
-				for _, w := range words(k) {
-					if len(w) > 2 && strings.Contains(lreq, w) {
-						s++
-					}
-				}
-				if s > bs || s == bs && k < best {
-					best, bs = k, s
-				}
-			}
-			ps[best] = 0.9
-			out[id] = map[string]any{"type": "choice", "probabilities": ps}
-		case "noul":
-			p := 0.9
-			if f.no != nil && f.no(text, req) {
-				p = 0.05
-			}
-			out[id] = map[string]any{"type": "noul", "noul": p}
-		case "text":
-			ns := numRe.FindAllString(req, -1)
-			v := ""
-			if len(ns) > 0 {
-				v = ns[len(ns)-1]
-			}
-			out[id] = map[string]any{"type": "text", "text": v, "span_prob": 0.8, "found": 0.9}
-		}
-	}
-	return &decide.Answers{Raw: out}, nil
-}
-
-// script is an LLM: loop turns come from loop (by request), authoring
-// answers from json (by system prompt).
-type script struct {
-	verify func(user string) string // answers checks; nil: "VERDICT: correct"
-	hints  []string                 // loop requests that carried a note
-	loop   map[string][]llm.ChatReply
-	json   func(system, user string) string
-	calls  int
-	pos    map[string]int
-}
-
-func (s *script) Chat(_ context.Context, msgs []llm.Msg, _ []llm.Tool, _ float64, _, _ int) (llm.ChatReply, error) {
-	s.calls++
-	if strings.HasPrefix(msgs[0].Content, "A fast assistant") {
-		if s.verify == nil {
-			return llm.ChatReply{Text: "VERDICT: correct"}, nil
-		}
-		return llm.ChatReply{Text: s.verify(msgs[1].Content)}, nil
-	}
-	var task string
-	for _, m := range msgs {
-		if m.Role == "user" {
-			task = m.Content // the last user message is the request
-		}
-	}
-	if strings.Contains(task, "(Note: ") {
-		s.hints = append(s.hints, task)
-	}
-	for k, rs := range s.loop {
-		if strings.Contains(task, k) {
-			i := s.pos[k]
-			s.pos[k]++
-			if i < len(rs) {
-				return rs[i], nil
-			}
-		}
-	}
-	return llm.ChatReply{Text: "(unscripted)"}, nil
-}
-
-func (s *script) ChatJSON(_ context.Context, msgs []llm.Msg, _ map[string]any, _ float64, _, _ int) (llm.ChatReply, error) {
-	s.calls++
-	return llm.ChatReply{Text: s.json(msgs[0].Content, msgs[len(msgs)-1].Content)}, nil
-}
 
 func call(name string, args map[string]any) llm.ChatReply {
 	b, _ := json.Marshal(args)
@@ -139,6 +37,12 @@ func open(t *testing.T) *sandbox.Workspace {
 	} {
 		os.WriteFile(filepath.Join(dir, "config", name), []byte(s), 0o644)
 	}
+	for name, s := range map[string]string{
+		"main.py":  "print('hi')\n",
+		"other.py": "print('there')\n",
+	} {
+		os.WriteFile(filepath.Join(dir, name), []byte(s), 0o644)
+	}
 	w, err := sandbox.Open(context.Background(), sandbox.Config{Wasm: wasm, HostDir: dir, CacheDir: filepath.Join(os.TempDir(), "dbox-test-wazero")})
 	if err != nil {
 		t.Fatal(err)
@@ -147,321 +51,6 @@ func open(t *testing.T) *sandbox.Workspace {
 	return w
 }
 
-const lookupSpec = `{"name": "config-lookup",
- "examples": ["What is the pool_size in staging?", "What is the ttl_s in prod?", "What is the pool_size in prod?"],
- "near_misses": ["Set pool_size in staging to 10", "Set ttl_s in prod to 5"],
- "entry": [{"question": "Does the request ask for the value of a setting without changing it?", "yes": "it asks what a setting is", "no": "it asks to change a setting"}],
- "nodes": [
-  {"id": "env", "kind": "choice", "text": "Which config file is for the environment the request names?", "options": {"command": "ls config/*.ini"}, "present": "Is one of the options the config file for the environment the request names?", "yes": "an option is that file", "no": "no option is that file"},
-  {"id": "file", "kind": "read", "text": "{env}"},
-  {"id": "line", "kind": "choice", "text": "Which line sets the setting the request asks about?", "options": {"lines_of": "file"}, "present": "Does one of the options set the setting the request asks about?", "yes": "a line sets it", "no": "no line sets it"},
-  {"id": "answer", "kind": "reply", "text": "{line|key} is {line|value} in {env}."}]}`
-
-const changeSpec = `{"name": "config-change",
- "examples": ["Set ttl_s in staging to 600", "Set pool_size in prod to 80", "Set ttl_s in prod to 120"],
- "near_misses": ["What is the ttl_s in staging?", "What is the pool_size in prod?"],
- "entry": [{"question": "Does the request ask to change a setting?", "yes": "it asks to set a setting to a new value", "no": "it asks what a setting is"}],
- "nodes": [
-  {"id": "env", "kind": "choice", "text": "Which config file is for the environment the request names?", "options": {"command": "ls config/*.ini"}, "present": "Is one of the options the config file for the environment the request names?", "yes": "an option is that file", "no": "no option is that file"},
-  {"id": "file", "kind": "read", "text": "{env}"},
-  {"id": "line", "kind": "choice", "text": "Which line sets the setting the request wants changed?", "options": {"lines_of": "file"}, "present": "Does one of the options set the setting the request wants changed?", "yes": "a line sets it", "no": "no line sets it"},
-  {"id": "value", "kind": "span", "text": "The new value the request asks for"},
-  {"id": "edit", "kind": "write", "path": "{env}", "old": "{line|line}", "new": "{line|key} = {value}"},
-  {"id": "done", "kind": "reply", "text": "Set {line|key} to {value} in {env}."}]}`
-
-func TestLearnThenServe(t *testing.T) {
-	ctx := context.Background()
-	w := open(t)
-	llmS := &script{pos: map[string]int{}, loop: map[string][]llm.ChatReply{
-		"pool_size in staging": {call("run", map[string]any{"command": "cat config/staging.ini"}), {Text: "pool_size is 20 in staging."}},
-		"ttl_s in staging to 600": {call("write", map[string]any{"path": "config/staging.ini", "old": "ttl_s = 300", "new": "ttl_s = 600"}),
-			{Text: "Set ttl_s to 600 in staging."}},
-	}, json: func(system, user string) string {
-		switch {
-		case strings.HasPrefix(system, "You write procedures"):
-			if strings.Contains(user, "to 600") {
-				return changeSpec
-			}
-			return lookupSpec
-		case strings.HasPrefix(system, "You check the work"):
-			return `{"verdicts": [{"n": 1, "ok": true, "reason": "right"}, {"n": 2, "ok": true, "reason": "right"}]}`
-		}
-		t.Fatalf("unexpected JSON call: %s", system[:40])
-		return ""
-	}}
-	// the lookup's gate says no to change requests, the change's to lookups
-	d := fakeD1{no: func(q, req string) bool {
-		change := strings.HasPrefix(req, "Set ")
-		return strings.Contains(q, "without changing it") && change || strings.Contains(q, "ask to change a setting") && !change
-	}}
-	a := New(Config{D: d, LLM: llmS, W: w, Library: t.TempDir(), Learn: true})
-
-	// 1. empty library: the LLM does it, and the library learns a lookup
-	reply, err := a.Turn(ctx, "What is the pool_size in staging?")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "pool_size is 20 in staging." {
-		t.Fatalf("turn 1 reply %q", reply)
-	}
-	procs, _ := lib.Load(a.Library)
-	if len(procs) != 1 || procs[0].Name != "config-lookup" {
-		t.Fatalf("library after turn 1: %v", names(procs))
-	}
-
-	// 2. a variant: d1 serves it with no LLM call
-	before := llmS.calls
-	reply, err = a.Turn(ctx, "What is the ttl_s in prod?")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "ttl_s is 900 in config/prod.ini." || llmS.calls != before {
-		t.Fatalf("turn 2: reply %q, llm calls %d", reply, llmS.calls-before)
-	}
-
-	// 3. a change: the lookup's gate turns it away; the LLM edits; the
-	// library learns a change procedure, replayed on the project as it was,
-	// and the LLM's edit is what is left in the project
-	reply, err = a.Turn(ctx, "Set ttl_s in staging to 600")
-	if err != nil {
-		t.Fatal(err)
-	}
-	procs, _ = lib.Load(a.Library)
-	if len(procs) != 2 {
-		t.Fatalf("library after turn 3: %v", names(procs))
-	}
-	staging, _ := w.ReadFile("config/staging.ini")
-	prod, _ := w.ReadFile("config/prod.ini")
-	if !strings.Contains(string(staging), "ttl_s = 600") || !strings.Contains(string(prod), "pool_size = 50\n") || !strings.Contains(string(prod), "ttl_s = 900") {
-		t.Fatalf("project after turn 3 (replays must leave no trace):\nstaging:\n%s\nprod:\n%s", staging, prod)
-	}
-	if got := w.ChangedSince(sandbox.Snapshot{}); len(got) != 1 || got[0] != "config/staging.ini" {
-		t.Fatalf("changed files after turn 3: %v", got)
-	}
-	r, err := w.Exec(ctx, "cat /work/config/prod.ini", sandbox.ExecOptions{})
-	if err != nil || strings.Contains(r.Stdout, "80") || strings.Contains(r.Stdout, "120") {
-		t.Fatalf("guest prod.ini after replays: %q %v", r.Stdout, err)
-	}
-
-	// 4. another change: d1 does it alone
-	before = llmS.calls
-	reply, err = a.Turn(ctx, "Set pool_size in prod to 75")
-	if err != nil {
-		t.Fatal(err)
-	}
-	prod, _ = w.ReadFile("config/prod.ini")
-	if llmS.calls != before || !strings.Contains(string(prod), "pool_size = 75") {
-		t.Fatalf("turn 4: reply %q, llm calls %d, prod:\n%s", reply, llmS.calls-before, prod)
-	}
-}
-
-func names(ps []*lib.Procedure) []string {
-	var out []string
-	for _, p := range ps {
-		out = append(out, p.Name+"@"+p.Version)
-	}
-	return out
-}
-
-// A procedure that fails replay goes back to the author with where it
-// stopped; the corrected one is kept, and a run that fails every attempt
-// is recorded in the budget.
-func TestAuthorFeedback(t *testing.T) {
-	ctx := context.Background()
-	w := open(t)
-	bad := strings.Replace(lookupSpec, `"command": "ls config/*.ini"`, `"command": "ls conf/*.ini"`, 1)
-	var feedback []string
-	n := 0
-	llmS := &script{pos: map[string]int{}, loop: map[string][]llm.ChatReply{
-		"pool_size in staging": {call("run", map[string]any{"command": "cat config/staging.ini"}), {Text: "pool_size is 20 in staging."}},
-	}, json: func(system, user string) string {
-		switch {
-		case strings.HasPrefix(system, "You write procedures"):
-			n++
-			if n > 1 {
-				feedback = append(feedback, user)
-			}
-			if n == 1 {
-				return bad
-			}
-			return lookupSpec
-		case strings.HasPrefix(system, "You check the work"):
-			return `{"verdicts": [{"n": 1, "ok": true, "reason": "right"}, {"n": 2, "ok": true, "reason": "right"}]}`
-		}
-		return "{}"
-	}}
-	d := fakeD1{no: func(q, req string) bool {
-		return strings.HasPrefix(req, "Set ") && strings.Contains(q, "without changing it")
-	}}
-	a := New(Config{D: d, LLM: llmS, W: w, Library: t.TempDir(), Learn: true})
-	if _, err := a.Turn(ctx, "What is the pool_size in staging?"); err != nil {
-		t.Fatal(err)
-	}
-	procs, _ := lib.Load(a.Library)
-	if n != 2 || len(procs) != 1 || len(feedback) != 1 {
-		t.Fatalf("author calls %d, library %v, feedback %q", n, names(procs), feedback)
-	}
-	if !strings.Contains(feedback[0], `stopped at node "env"`) {
-		t.Fatalf("feedback does not name the bad node: %s", feedback[0])
-	}
-	t.Log(feedback[0][strings.LastIndex(feedback[0], "Fix these"):])
-	if procs[0].Author != "llm attempt 2" {
-		t.Fatalf("author %q", procs[0].Author)
-	}
-
-	// every attempt bad: nothing saved, the budget remembers the kind
-	n = -100
-	llmS.loop["ttl_s in prod"] = []llm.ChatReply{call("run", map[string]any{"command": "cat config/prod.ini"}), {Text: "ttl_s is 900 in prod."}}
-	os.RemoveAll(a.Library)
-	os.MkdirAll(a.Library, 0o755)
-	llmS.json = func(system, user string) string {
-		if strings.HasPrefix(system, "You write procedures") {
-			return bad
-		}
-		return `{"verdicts": []}`
-	}
-	if _, err := a.Turn(ctx, "What is the ttl_s in prod?"); err != nil {
-		t.Fatal(err)
-	}
-	procs, _ = lib.Load(a.Library)
-	b := a.budget()
-	// the failure is in the budget; the request is recorded anyway
-	if len(procs) != 1 || procs[0].Author != "recorded" || len(b.Entries) != 1 || b.Entries[0].Fails != 1 {
-		t.Fatalf("after failed authoring: library %v, budget %+v", names(procs), b.Entries)
-	}
-}
-
-func TestNearMisses(t *testing.T) {
-	var s spec
-	if err := json.Unmarshal([]byte(lookupSpec), &s); err != nil {
-		t.Fatal(err)
-	}
-	p, errs := s.toProcedure()
-	if len(errs) > 0 {
-		t.Fatal(errs)
-	}
-	loose := New(Config{D: fakeD1{}})
-	fb, err := loose.checkNearMisses(context.Background(), p)
-	if err != nil || !strings.Contains(fb, `"Set pool_size in staging to 10"`) {
-		t.Fatalf("a gate that lets near misses through: %q %v", fb, err)
-	}
-	tight := New(Config{D: fakeD1{no: func(q, req string) bool { return strings.HasPrefix(req, "Set ") }}})
-	if fb, err := tight.checkNearMisses(context.Background(), p); err != nil || fb != "" {
-		t.Fatalf("a gate that turns them away: %q %v", fb, err)
-	}
-}
-
-func saveSpec(t *testing.T, dir, js string) {
-	t.Helper()
-	var sp spec
-	if err := json.Unmarshal([]byte(js), &sp); err != nil {
-		t.Fatal(err)
-	}
-	p, errs := sp.toProcedure()
-	if len(errs) > 0 {
-		t.Fatal(errs)
-	}
-	p.Author = "llm attempt 1"
-	if err := lib.Save(dir, p); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func procByName(t *testing.T, dir, name string) *lib.Procedure {
-	t.Helper()
-	ps, _ := lib.Load(dir)
-	for _, p := range ps {
-		if p.Name == name {
-			return p
-		}
-	}
-	t.Fatalf("no procedure %s in %v", name, names(ps))
-	return nil
-}
-
-// Trust: results are checked until Trust of them were right; then d1
-// serves alone. A wrong result is undone, the LLM does the request with
-// the check's finding, and the procedure is repaired.
-func TestTrustAndRepair(t *testing.T) {
-	ctx := context.Background()
-	w := open(t)
-	dir := t.TempDir()
-	saveSpec(t, dir, lookupSpec)
-	saveSpec(t, dir, changeSpec)
-	d := fakeD1{no: func(q, req string) bool {
-		change := strings.HasPrefix(req, "Set ")
-		return strings.Contains(q, "without changing it") && change || strings.Contains(q, "ask to change a setting") && !change
-	}}
-	llmS := &script{pos: map[string]int{}, loop: map[string][]llm.ChatReply{
-		"ttl_s in staging to 600": {call("write", map[string]any{"path": "config/staging.ini", "old": "ttl_s = 300", "new": "ttl_s = 600"}), {Text: "Set ttl_s to 600."}},
-	}, json: func(system, user string) string {
-		switch {
-		case strings.HasPrefix(system, "A procedure for a small decision model"):
-			return `{"same_kind": true, "reason": "same"}`
-		case strings.HasPrefix(system, "You write procedures"):
-			return changeSpec
-		case strings.HasPrefix(system, "You check the work"):
-			return `{"verdicts": [{"n": 1, "ok": true, "reason": "right"}, {"n": 2, "ok": true, "reason": "right"}]}`
-		}
-		return "{}"
-	}}
-	a := New(Config{D: d, LLM: llmS, W: w, Library: dir, Learn: true, Trust: 2})
-
-	for i, req := range []string{"What is the ttl_s in prod?", "What is the pool_size in prod?"} {
-		before := llmS.calls
-		reply, err := a.Turn(ctx, req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if llmS.calls != before+1 || !strings.Contains(reply, "config/prod.ini") {
-			t.Fatalf("check %d: reply %q, llm calls %d (want 1: the check)", i+1, reply, llmS.calls-before)
-		}
-	}
-	if p := procByName(t, dir, "config-lookup"); p.Stats.Checked != 2 {
-		t.Fatalf("checked %d, want 2", p.Stats.Checked)
-	}
-	before := llmS.calls
-	if _, err := a.Turn(ctx, "What is the pool_size in staging?"); err != nil || llmS.calls != before {
-		t.Fatalf("a trusted procedure was checked again (llm calls %d) %v", llmS.calls-before, err)
-	}
-
-	// the change procedure's result is checked and found wrong
-	llmS.verify = func(string) string { return "VERDICT: wrong: the cache section also needs a comment" }
-	reply, err := a.Turn(ctx, "Set ttl_s in staging to 600")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "Set ttl_s to 600." {
-		t.Fatalf("the LLM did not take over: %q", reply)
-	}
-	if len(llmS.hints) == 0 || !strings.Contains(llmS.hints[0], "the cache section also needs a comment") {
-		t.Fatalf("the LLM did not get the check's finding: %q", llmS.hints)
-	}
-	p := procByName(t, dir, "config-change")
-	if p.Version != "v02" || p.Stats.Checked != 0 || p.Stats.Wrong != 1 {
-		t.Fatalf("after a wrong result: %s checked %d wrong %d (want v02, 0, 1)", p.Version, p.Stats.Checked, p.Stats.Wrong)
-	}
-	staging, _ := w.ReadFile("config/staging.ini")
-	if !strings.Contains(string(staging), "ttl_s = 600") || len(w.ChangedSince(sandbox.Snapshot{})) != 1 {
-		t.Fatalf("project after the repaired turn:\n%s", staging)
-	}
-}
-
-func TestParseVerdict(t *testing.T) {
-	for in, want := range map[string]verdict{
-		"VERDICT: correct": {verdict: "correct"},
-		"**VERDICT: wrong: app/__init__.py also has the version**": {verdict: "wrong", reason: "app/__init__.py also has the version"},
-		"Looks fine.\nVERDICT: Correct.":                           {verdict: "correct"},
-		"I think so":                                               {},
-	} {
-		if got := parseVerdict(in); got != want {
-			t.Errorf("parseVerdict(%q) = %+v, want %+v", in, got, want)
-		}
-	}
-}
-
-// cutOffLLM fails its first call the way llama-server does when a tool
-// call runs past the reply limit, then answers.
 type cutOffLLM struct {
 	calls int
 	saw   string
@@ -474,10 +63,6 @@ func (c *cutOffLLM) Chat(ctx context.Context, msgs []llm.Msg, tools []llm.Tool, 
 	}
 	c.saw = msgs[len(msgs)-1].Content
 	return llm.ChatReply{Text: "Wrote it in parts."}, nil
-}
-
-func (c *cutOffLLM) ChatJSON(ctx context.Context, msgs []llm.Msg, schema map[string]any, temperature float64, seed, maxTokens int) (llm.ChatReply, error) {
-	return llm.ChatReply{Text: "{}"}, nil
 }
 
 func TestCutOffCallRecovers(t *testing.T) {
@@ -504,13 +89,9 @@ func (c *cutWriteLLM) Chat(ctx context.Context, msgs []llm.Msg, tools []llm.Tool
 	c.saw = msgs
 	if c.calls == 1 {
 		return llm.ChatReply{Finish: "length", Calls: []llm.ToolCall{{ID: "w1", Name: "write",
-			Args: `{"path": "app.py", "old": "", "new": "import json\ndef main():\n    print(\"hi\")\ndef unfinish`}}}, nil
+			Args: `{"filePath": "app.py", "content": "import json\ndef main():\n    print(\"hi\")\ndef unfinish`}}}, nil
 	}
 	return llm.ChatReply{Text: "done"}, nil
-}
-
-func (c *cutWriteLLM) ChatJSON(ctx context.Context, msgs []llm.Msg, schema map[string]any, temperature float64, seed, maxTokens int) (llm.ChatReply, error) {
-	return llm.ChatReply{Text: "{}"}, nil
 }
 
 func TestCutOffWriteKeepsLines(t *testing.T) {
@@ -541,62 +122,611 @@ func TestCutOffWriteKeepsLines(t *testing.T) {
 
 func TestPartialArgs(t *testing.T) {
 	for in, want := range map[string]string{
-		`{"path": "a.py", "new": "x\ny`:  "x\ny",
-		`{"path": "a.py", "new": "x\\`:   "x\\",
-		`{"path": "a.py", "new": "x\`:    "x",
-		`{"path": "a.py", "new": "x\u00`: "x",
-		`{"path": "a.py", "new": "x"}`:   "x",
+		`{"filePath": "a.py", "content": "x\ny`:  "x\ny",
+		`{"filePath": "a.py", "content": "x\\`:   "x\\",
+		`{"filePath": "a.py", "content": "x\`:    "x",
+		`{"filePath": "a.py", "content": "x\u00`: "x",
+		`{"filePath": "a.py", "content": "x"}`:   "x",
 	} {
 		m := partialArgs(in)
-		if m["path"] != "a.py" || m["new"] != want {
+		if m["filePath"] != "a.py" || m["content"] != want {
 			t.Errorf("partialArgs(%q) = %q", in, m)
 		}
 	}
 }
 
-// Recall: when the LLM cannot write a procedure, the turn is recorded, and
-// the same request, reworded, is then served by d1 alone.
-func TestRecordWhenAuthoringFails(t *testing.T) {
-	ctx := context.Background()
+// The sandbox runs commands with bash, and the tools behave as opencode's
+// over the real workspace.
+func TestToolsInSandbox(t *testing.T) {
 	w := open(t)
-	cmd := `python3 -c "print([0, 1, 1, 2, 3, 5, 8])"`
-	llmS := &script{pos: map[string]int{}, loop: map[string][]llm.ChatReply{
-		"fibonacci": {
-			call("run", map[string]any{"command": `python3 -c "import math; print(math.fibonacci(3))"`}), // fails
-			call("run", map[string]any{"command": cmd}),
-			{Text: "Here it is:\n\n[0, 1, 1, 2, 3, 5, 8]\n\nComputed with a loop in {python}."},
-		},
-	}, json: func(system, user string) string {
-		return `{"name": "x", "nodes": []}` // the LLM cannot write procedures
-	}}
-	d := fakeD1{no: func(q, req string) bool {
-		// the recorded gate lets in rewordings of the request, nothing else
-		return strings.Contains(q, "exactly what this earlier request asked") && !strings.Contains(strings.ToLower(req), "fibonacci")
-	}}
-	lib0 := t.TempDir()
-	a := New(Config{D: d, LLM: llmS, W: w, Library: lib0, Learn: true})
-	if _, err := a.Turn(ctx, "Can you run python to generate the fibonacci sequence?"); err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	tl := tools.New(w, tools.Limits{})
+	r, err := tl.Bash(ctx, `[[ 1 -eq 1 ]] && echo "bash $(cat <(echo ok))"`, 0)
+	if err != nil || r.Out != "bash ok" {
+		t.Fatalf("bash: %q %v", r.Out, err)
 	}
-	ps, _ := lib.Load(lib0)
-	var p *lib.Procedure
-	for _, q := range ps {
-		if q.Author == "recorded" {
-			p = q
+	if r := tl.Read(ctx, "config", 0, 0); r.Out != "Read directory config, entries 1-2\nprod.ini\nstaging.ini" {
+		t.Fatalf("read dir: %q", r.Out)
+	}
+	if r := tl.Read(ctx, "config/prod.ini", 2, 1); r.Out != "Read file config/prod.ini, lines 2-2\n2: pool_size = 50\n[Output truncated. Continue reading with offset: 3]" {
+		t.Fatalf("read: %q", r.Out)
+	}
+	if r := tl.Edit(ctx, "config/prod.ini", "pool_size = 50", "pool_size = 64", false); !r.OK() {
+		t.Fatalf("edit: %q", r.Out)
+	}
+	if r := tl.Write(ctx, "new/dir/x.txt", "hi\n"); !r.OK() {
+		t.Fatalf("write: %q", r.Out)
+	}
+	r, _ = tl.Bash(ctx, "grep pool_size config/prod.ini; cat new/dir/x.txt", 0)
+	if r.Out != "pool_size = 64\nhi" {
+		t.Fatalf("after edits: %q", r.Out)
+	}
+}
+
+// firstD1 is a decision model that prefers the first option (sorted) of
+// every choice and says yes to every noul.
+type firstD1 struct{}
+
+func (firstD1) Ask(_ context.Context, _ any, qs map[string]any) (*decide.Answers, error) {
+	out := map[string]any{}
+	for id, q := range qs {
+		m := q.(map[string]any)
+		switch m["type"] {
+		case "choice":
+			var ks []string
+			for k := range m["criteria"].(map[string]any) {
+				ks = append(ks, k)
+			}
+			sort.Strings(ks)
+			ps := map[string]any{}
+			for i, k := range ks {
+				ps[k] = 0.1 / float64(len(ks))
+				if i == 0 {
+					ps[k] = 0.9
+				}
+			}
+			out[id] = map[string]any{"type": "choice", "probabilities": ps}
+		case "noul":
+			out[id] = map[string]any{"type": "noul", "noul": 0.9}
 		}
 	}
-	if p == nil {
-		t.Fatalf("nothing recorded: %v", names(ps))
+	return &decide.Answers{Raw: out}, nil
+}
+
+// steps is an LLM that answers with scripted replies and keeps every request.
+type steps struct {
+	replies []llm.ChatReply
+	seen    [][]llm.Msg
+	tools   [][]llm.Tool
+}
+
+func (s *steps) Chat(_ context.Context, msgs []llm.Msg, tools []llm.Tool, _ float64, _, _ int) (llm.ChatReply, error) {
+	s.seen = append(s.seen, append([]llm.Msg(nil), msgs...))
+	s.tools = append(s.tools, tools)
+	if len(s.replies) == 0 {
+		return llm.ChatReply{Text: "done"}, nil
 	}
-	if len(p.Nodes) != 2 || p.Nodes[0].Run != cmd || p.Nodes[1].Reply != "Here it is:\n\n{dbox_out_1}\n\nComputed with a loop in {python}." {
-		t.Fatalf("recorded %+v", p.Nodes)
-	}
-	before := llmS.calls
-	reply, err := a.Turn(ctx, "Generate the fibonacci sequence with python")
+	r := s.replies[0]
+	s.replies = s.replies[1:]
+	return r, nil
+}
+
+// testCommand is an offerable routine call: the whitelist drops `ls`.
+const testCommand = "python3 -m py_compile main.py && echo compiled"
+
+func testShape() string {
+	c, _ := cache.Generalize("bash", map[string]any{"command": testCommand}, "/work")
+	return c.Shape
+}
+
+// cacheWith is a project library that has seen testCommand start a turn.
+func cacheWith(t *testing.T) *cache.DB {
+	t.Helper()
+	db, err := cache.Open(filepath.Join(t.TempDir(), "library.db"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if llmS.calls != before || !strings.Contains(reply, "[0, 1, 1, 2, 3, 5, 8]") || !strings.Contains(reply, "{python}") {
-		t.Fatalf("not served by d1: %d LLM calls, reply %q", llmS.calls-before, reply)
+	t.Cleanup(func() { db.Close() })
+	args := map[string]any{"command": testCommand, "description": "Compile main.py"}
+	c, _ := cache.Generalize("bash", args, "/work")
+	if _, err := db.Observe(context.Background(), c, args, 0); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func fate(db *cache.DB, shape string) (shown, taken, edited int) {
+	db.SQL().QueryRow(`SELECT shown, taken, edited FROM template WHERE shape = ?`, shape).Scan(&shown, &taken, &edited)
+	return
+}
+
+func TestDecisionTakesOffer(t *testing.T) {
+	db := cacheWith(t)
+	l := &steps{replies: []llm.ChatReply{call("decision", map[string]any{"id": 1}), {Text: "compiled"}}}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t), Cache: db, Learn: true})
+	reply, err := a.Turn(context.Background(), "compile the project")
+	if err != nil || reply != "compiled" {
+		t.Fatal(reply, err)
+	}
+	first := l.seen[0][len(l.seen[0])-1].Content
+	if !strings.Contains(first, "1. bash: "+testCommand) {
+		t.Fatalf("no offer with the request: %q", first)
+	}
+	out := l.seen[1][len(l.seen[1])-1].Content
+	if !strings.Contains(out, "compiled") {
+		t.Fatalf("the offered call did not run: %q", out)
+	}
+	if _, taken, _ := fate(db, testShape()); taken != 1 {
+		t.Fatalf("taken %d", taken)
+	}
+	// the offered call counts as seen again, and a stale number is refused
+	l.replies = []llm.ChatReply{call("decision", map[string]any{"id": 1}), {Text: "ok"}}
+	a.Turn(context.Background(), "and again?")
+	if got := l.seen[3][len(l.seen[3])-1].Content; !strings.Contains(got, "there is no offered call 1 now") {
+		t.Fatalf("a stale number was taken: %q", got)
+	}
+}
+
+func TestDecisionWithChange(t *testing.T) {
+	db := cacheWith(t)
+	l := &steps{replies: []llm.ChatReply{call("decision", map[string]any{"id": 1, "oldString": "main.py", "newString": "other.py"}), {Text: "ok"}}}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t), Cache: db, Learn: true})
+	if _, err := a.Turn(context.Background(), "compile the project"); err != nil {
+		t.Fatal(err)
+	}
+	out := strings.Split(l.seen[1][len(l.seen[1])-1].Content, "<fast_decisions>")[0]
+	if !strings.Contains(out, "compiled") || strings.Contains(out, "main.py") {
+		t.Fatalf("the changed call did not run: %q", out)
+	}
+	if _, _, edited := fate(db, testShape()); edited != 1 {
+		t.Fatalf("edited %d", edited)
+	}
+}
+
+// The prompt cache holds within a turn: the tools never change, and each
+// request extends the one before it.
+func TestOffersKeepThePrefix(t *testing.T) {
+	db := cacheWith(t)
+	l := &steps{replies: []llm.ChatReply{
+		call("bash", map[string]any{"command": testCommand, "description": "compile"}),
+		call("read", map[string]any{"filePath": "config/prod.ini"}),
+		{Text: "done"}}}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t), Cache: db, Learn: true})
+	if _, err := a.Turn(context.Background(), "compile the project"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(l.seen); i++ {
+		tb, _ := json.Marshal(l.tools[i])
+		ta, _ := json.Marshal(l.tools[0])
+		if string(tb) != string(ta) {
+			t.Fatal("the tools changed between steps")
+		}
+		prev, cur := l.seen[i-1], l.seen[i]
+		for j := range prev {
+			pb, _ := json.Marshal(prev[j])
+			cb, _ := json.Marshal(cur[j])
+			if string(pb) != string(cb) {
+				t.Fatalf("step %d changed message %d:\n%s\n%s", i, j, pb, cb)
+			}
+		}
+	}
+	// the LLM's own call of the offered command counts as taken
+	if _, taken, _ := fate(db, testShape()); taken != 1 {
+		t.Fatalf("taken %d", taken)
+	}
+}
+
+// fnLLM answers each request with a function of what it sees.
+type fnLLM func(msgs []llm.Msg) llm.ChatReply
+
+func (f fnLLM) Chat(_ context.Context, msgs []llm.Msg, _ []llm.Tool, _ float64, _, _ int) (llm.ChatReply, error) {
+	return f(msgs), nil
+}
+
+// An earlier edit is offered for revision and changed with decision: the
+// change applies to its new text.
+func TestDecisionRevisesEdit(t *testing.T) {
+	db := cacheWith(t)
+	a0 := map[string]any{"filePath": "/work/config/prod.ini", "oldString": "pool_size = 40", "newString": "pool_size = 50"}
+	c, _ := cache.Generalize("edit", a0, "/work")
+	if _, err := db.Observe(context.Background(), c, a0, 0); err != nil {
+		t.Fatal(err)
+	}
+	const offer = `edit: config/prod.ini: "pool_size = 50" → "pool_size = 50"`
+	var result string
+	l := fnLLM(func(msgs []llm.Msg) llm.ChatReply {
+		last := msgs[len(msgs)-1]
+		if last.Role == "tool" {
+			result = last.Content
+			return llm.ChatReply{Text: "done"}
+		}
+		for _, line := range strings.Split(last.Content, "\n") {
+			if strings.Contains(line, offer) {
+				var id int
+				fmt.Sscanf(line, "%d.", &id)
+				return call("decision", map[string]any{"id": id, "oldString": "50", "newString": "75"})
+			}
+		}
+		t.Fatalf("the earlier edit was not offered:\n%s", last.Content)
+		return llm.ChatReply{}
+	})
+	w := open(t)
+	a := New(Config{D: firstD1{}, LLM: l, W: w, Cache: db, Learn: true})
+	if _, err := a.Turn(context.Background(), "set the prod pool size to 75"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := w.ReadFile("config/prod.ini")
+	if !strings.Contains(string(b), "pool_size = 75") {
+		t.Fatalf("not revised (%q): %s", result, b)
+	}
+	if _, _, edited := fate(db, "⟨path⟩"); edited != 1 {
+		t.Fatalf("edited %d", edited)
+	}
+}
+
+func TestOneChange(t *testing.T) {
+	for _, c := range []struct{ have, want, old, nw string }{
+		{"go build ./...", "go build ./...", "", ""},
+		{"pool_size = 50", "pool_size = 75", "50", "75"},
+		{"python -m pytest tests/test_a.py -x", "python -m pytest tests/test_b.py -x", "test_a.py", "test_b.py"},
+		{"wc -l main.go", "wc -l util.go", "main.go", "util.go"},
+	} {
+		old, nw, ok := oneChange(c.have, c.want)
+		if !ok || old != c.old || nw != c.nw {
+			t.Errorf("%q → %q: %q %q %v", c.have, c.want, old, nw, ok)
+		}
+	}
+	for _, c := range [][2]string{
+		{"ls", "git status --porcelain --branch"}, // most of it changed
+		{"echo a a", "echo a b a"},                // the changed text is not unique
+	} {
+		if _, _, ok := oneChange(c[0], c[1]); ok {
+			t.Errorf("%q → %q: taken as one change", c[0], c[1])
+		}
+	}
+}
+
+// An offered call the LLM writes itself is kept in the history as the
+// decision that makes it.
+func TestWrittenOfferKeptAsDecision(t *testing.T) {
+	db := cacheWith(t)
+	l := &steps{replies: []llm.ChatReply{
+		call("bash", map[string]any{"command": "python3 -m py_compile other.py && echo compiled", "description": "compile"}), // one change from testCommand
+		{Text: "done"}}}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t), Cache: db, Learn: true})
+	if _, err := a.Turn(context.Background(), "compile the project"); err != nil {
+		t.Fatal(err)
+	}
+	msgs := l.seen[1]
+	asst := msgs[len(msgs)-2]
+	if len(asst.Calls) != 1 || asst.Calls[0].Name != "decision" || asst.Calls[0].Args != `{"id":1,"newString":"other.py","oldString":"main.py"}` {
+		t.Fatalf("history keeps %+v", asst.Calls)
+	}
+	if out := msgs[len(msgs)-1].Content; !strings.Contains(out, "compiled") {
+		t.Fatalf("the call did not run: %q", out)
+	}
+	if _, _, edited := fate(db, testShape()); edited != 1 {
+		t.Fatalf("edited %d", edited)
+	}
+}
+
+// forcing is an LLM that can start a reply: the forced step picks offer
+// pick; free steps follow the script.
+type forcing struct {
+	steps
+	pick   int
+	forced int
+}
+
+func (f *forcing) ChatWith(_ context.Context, msgs []llm.Msg, _ []llm.Tool, _ float64, _, _ int, x llm.Extra) (llm.ChatReply, error) {
+	f.forced++
+	if x.Prefill != "P" || len(x.Stop) != 1 || x.Stop[0] != "S" {
+		return llm.ChatReply{}, fmt.Errorf("bad extra %+v", x)
+	}
+	return call("decision", map[string]any{"id": f.pick}), nil
+}
+
+func (f *forcing) CallPrefix(context.Context, []llm.Tool, string, string) (string, string, error) {
+	return "P", "S", nil
+}
+
+// routineCache is a library where testCommand succeeded twice (a routine
+// call, which forcing may start).
+func routineCache(t *testing.T) *cache.DB {
+	db := cacheWith(t)
+	args := map[string]any{"command": testCommand, "description": "Compile main.py"}
+	c, _ := cache.Generalize("bash", args, "/work")
+	db.Observe(context.Background(), c, args, 0)
+	return db
+}
+
+func TestForcedDecision(t *testing.T) {
+	db := routineCache(t)
+	l := &forcing{steps: steps{replies: []llm.ChatReply{{Text: "compiled"}}}, pick: 1}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t), Cache: db, Learn: true, Force: 0.5})
+	reply, err := a.Turn(context.Background(), "compile the project")
+	if err != nil || reply != "compiled" {
+		t.Fatal(reply, err)
+	}
+	// forced at the first step; the command is not offered again in the
+	// turn, so the second step is free
+	if l.forced != 1 || len(l.seen) != 1 {
+		t.Fatalf("forced %d, free %d", l.forced, len(l.seen))
+	}
+	if out := l.seen[0][len(l.seen[0])-1].Content; !strings.Contains(out, "compiled") {
+		t.Fatalf("the offer did not run: %q", out)
+	}
+	// a pass (0) falls through to the free step
+	l2 := &forcing{steps: steps{replies: []llm.ChatReply{{Text: "ok"}}}, pick: 0}
+	a2 := New(Config{D: firstD1{}, LLM: l2, W: open(t), Cache: routineCache(t), Learn: true, Force: 0.5})
+	if _, err := a2.Turn(context.Background(), "compile the project"); err != nil {
+		t.Fatal(err)
+	}
+	if l2.forced != 1 || len(l2.seen) != 1 {
+		t.Fatalf("pass: forced %d, free %d", l2.forced, len(l2.seen))
+	}
+}
+
+// greedy takes the first offer of the latest block whenever it is forced.
+type greedy struct {
+	steps
+	forced int
+}
+
+func (g *greedy) ChatWith(_ context.Context, msgs []llm.Msg, _ []llm.Tool, _ float64, _, _ int, _ llm.Extra) (llm.ChatReply, error) {
+	g.forced++
+	last := msgs[len(msgs)-1].Content
+	i := strings.Index(last, "<fast_decisions>\n")
+	id := 0
+	if i >= 0 {
+		fmt.Sscanf(last[i+len("<fast_decisions>\n"):], "%d.", &id)
+	}
+	return call("decision", map[string]any{"id": id}), nil
+}
+
+func (g *greedy) CallPrefix(context.Context, []llm.Tool, string, string) (string, string, error) {
+	return "P", "S", nil
+}
+
+// The loop from a live session: a forced call that fails is not offered,
+// nor forced, again in the turn.
+func TestFailedOfferNotRepeated(t *testing.T) {
+	db, err := cache.Open(filepath.Join(t.TempDir(), "library.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	args := map[string]any{"command": "python3 -m py_compile nothere.py", "description": "compile"}
+	c, _ := cache.Generalize("bash", args, "/work")
+	db.Observe(context.Background(), c, args, 0)
+	db.Observe(context.Background(), c, args, 0) // routine: may be forced
+	g := &greedy{steps: steps{replies: []llm.ChatReply{{Text: "there is no such file"}}}}
+	a := New(Config{D: firstD1{}, LLM: g, W: open(t), Cache: db, Learn: true, Force: 0.8})
+	if _, err := a.Turn(context.Background(), "compile nothere.py"); err != nil {
+		t.Fatal(err)
+	}
+	if g.forced != 1 || len(g.seen) != 1 {
+		t.Fatalf("forced %d times, %d free steps", g.forced, len(g.seen))
+	}
+	if strings.Contains(g.seen[0][len(g.seen[0])-1].Content, "<fast_decisions>") {
+		t.Fatal("the failed call was offered again")
+	}
+}
+
+// A question about the code must not be answered by changing it or by
+// running the suite; an edit or a run of the tests is offered only when the
+// request asks for work, or right after a change.
+func TestWantedByRequest(t *testing.T) {
+	edit := cache.Suggestion{Tool: "edit", Template: cache.Template{Tool: "edit", Family: "edit .py"}}
+	pytest := cache.Suggestion{Tool: "bash", Template: cache.Template{Tool: "bash", Family: "python -m pytest"}}
+	status := cache.Suggestion{Tool: "bash", Template: cache.Template{Tool: "bash", Family: "git status"}}
+	read := cache.Suggestion{Tool: "bash", Template: cache.Template{Tool: "bash", Family: "cat"}}
+	kept := func(st cache.State, p policy, s cache.Suggestion) bool {
+		out := wantedByRequest(st, p, []cache.Suggestion{s})
+		return len(out) == 1
+	}
+	question := cache.State{Request: "How many tests are there?"}
+	for _, s := range []cache.Suggestion{edit, pytest} {
+		if kept(question, policyInspect, s) {
+			t.Errorf("%s offered for a question", s.Tool)
+		}
+	}
+	if !kept(question, policyInspect, status) || !kept(question, policyInspect, read) {
+		t.Error("a cheap read-only offer was dropped for a question")
+	}
+	if !kept(cache.State{Request: "Run the tests."}, policyRun, pytest) {
+		t.Error("tests not offered when asked to run them")
+	}
+	if !kept(cache.State{Request: "Fix the failing test."}, policyChange, edit) {
+		t.Error("edit not offered when asked to fix")
+	}
+	afterEdit := cache.State{Request: "And now?", Steps: []cache.Step{{Tool: "edit"}}}
+	if !kept(afterEdit, policyChange, pytest) || !kept(afterEdit, policyChange, edit) {
+		t.Error("the natural next step after an edit was dropped")
+	}
+	if kept(cache.State{Request: "Hello!"}, policyAnswer, status) {
+		t.Error("an offer was kept for a chat turn")
+	}
+}
+
+func TestCodePolicy(t *testing.T) {
+	for _, c := range []struct {
+		req string
+		p   policy
+	}{
+		{"Hello!", policyAnswer},
+		{"What does your system prompt say?", policyAnswer},
+		{"What is the difference between a list and a tuple?", policyAnswer},
+		{"How many tests are there?", policyInspect},
+		{"Explain what count_items does.", policyInspect},
+		{"What is MAX_ITEMS?", policyInspect},
+		{"Run the tests.", policyRun},
+		{"Run the tests and tell me which test fails.", policyInspect},
+		{"Fix the failing test.", policyChange},
+		{"Change MAX_ITEMS to 300.", policyChange},
+		{"Now make MAX_ITEMS 100.", policyChange},
+		{"Enhance the application.", policyChange},
+	} {
+		if got, sure := codePolicy(c.req); got != c.p || !sure {
+			t.Errorf("%q: %v (sure %v), want %v", c.req, got, sure, c.p)
+		}
+	}
+}
+
+// A request for information is read-only; a request for work is not.
+func TestReadOnlyRequest(t *testing.T) {
+	for _, c := range []struct {
+		req string
+		ro  bool
+	}{
+		{"Run the tests and tell me which test fails.", true},
+		{"How many tests are there?", true},
+		{"What is MAX_ITEMS?", true},
+		{"Explain what count_items does.", true},
+		{"Which test fails?", true},
+		{"List the files.", true},
+		{"Show me the diff.", true},
+		{"Can you check it's AST?", true},
+		{"Fix the failing test.", false},
+		{"Change MAX_ITEMS to 300.", false},
+		{"Now make MAX_ITEMS 100.", false},
+		{"Do the TODO in parse_file.", false},
+		{"Enhance the application.", false},
+		{"Continue.", false},
+		{"Run the tests again.", true},
+	} {
+		if got := readOnlyRequest(c.req); got != c.ro {
+			t.Errorf("%q: read-only %v, want %v", c.req, got, c.ro)
+		}
+	}
+}
+
+// The model is not allowed to fix what it was only asked to report.
+func TestReadOnlyBlocksEdit(t *testing.T) {
+	w := open(t)
+	l := &steps{replies: []llm.ChatReply{
+		call("write", map[string]any{"filePath": "notes.txt", "content": "x"}),
+	}}
+	a := New(Config{LLM: l, W: w})
+	reply, err := a.Turn(context.Background(), "What files are there?")
+	if err != nil || reply == "" {
+		t.Fatal(reply, err)
+	}
+	if _, err := w.ReadFile("notes.txt"); err == nil {
+		t.Fatal("a read-only request wrote a file")
+	}
+	if !strings.Contains(reply, "did not edit any files") {
+		t.Fatalf("the blocked edit was not reported: %q", reply)
+	}
+}
+
+// A request to create is not read-only.
+func TestChangeAllowsWrite(t *testing.T) {
+	w := open(t)
+	l := &steps{replies: []llm.ChatReply{
+		call("write", map[string]any{"filePath": "notes.txt", "content": "x"}),
+		{Text: "Wrote notes.txt."},
+	}}
+	a := New(Config{LLM: l, W: w})
+	if _, err := a.Turn(context.Background(), "Create notes.txt with x."); err != nil {
+		t.Fatal(err)
+	}
+	b, err := w.ReadFile("notes.txt")
+	if err != nil || string(b) != "x" {
+		t.Fatalf("write did not run: %q %v", b, err)
+	}
+}
+
+// A turn that gets stuck must not teach the library its own loop.
+func TestStuckTurnUnlearns(t *testing.T) {
+	db, err := cache.Open(filepath.Join(t.TempDir(), "library.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	l := &steps{}
+	for i := 0; i < 6; i++ {
+		l.replies = append(l.replies, call("bash", map[string]any{"command": testCommand, "description": "compile"}))
+	}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t), Cache: db, Learn: true})
+	reply, err := a.Turn(context.Background(), "compile the project")
+	if err != nil || !strings.HasPrefix(reply, "I stopped:") {
+		t.Fatalf("reply %q, %v", reply, err)
+	}
+	if own, _ := db.Count(context.Background()); own != 0 {
+		t.Fatalf("%d templates learned from a stuck turn", own)
+	}
+}
+
+// --steps -1 removes the turn's step cap; the loop still ends on a reply.
+func TestNoStepLimit(t *testing.T) {
+	l := &steps{}
+	for i := 0; i < 15; i++ {
+		l.replies = append(l.replies, call("bash", map[string]any{"command": fmt.Sprintf("echo %d", i), "description": "step"}))
+	}
+	a := New(Config{LLM: l, W: open(t), Steps: -1})
+	reply, err := a.Turn(context.Background(), "Do the TODO")
+	if err != nil || reply != "done" || len(l.seen) != 16 {
+		t.Fatalf("reply %q, %d LLM calls, %v", reply, len(l.seen), err)
+	}
+}
+
+func TestNamesWhatRequestNames(t *testing.T) {
+	offer := func(cmd string) map[int]cache.Suggestion {
+		return map[int]cache.Suggestion{1: {Tool: "bash", Args: map[string]any{"command": cmd}, P: 0.9}}
+	}
+	for _, c := range []struct {
+		req, cmd string
+		ok       bool
+	}{
+		{"ls -la /", "ls -la", false},
+		{"list the folders in the root /", "ls -la", false},
+		{"list the folders in the root /", "ls -la /", true},
+		{"run the tests", "python -m unittest discover -s tests -v", true},
+		{"set MAX_ITEMS in src/inventory/store.py to 200", "rg -n MAX_ITEMS", true},
+		{"show me src/inventory/parser.py", "cat src/inventory/store.py", false},
+		{"what does go.mod require?", "cat go.mod", true},
+	} {
+		if got := namesWhatRequestNames(c.req, offer(c.cmd)); got != c.ok {
+			t.Errorf("%q / %q: %v", c.req, c.cmd, got)
+		}
+	}
+}
+
+func TestRecoverCall(t *testing.T) {
+	// the shape seen live: prose, a fence, the command, then the markup's tail
+	text := "Let me fix the path.\n\n**Step 1: Create the file**\n\n```bash\ncat > app.py << 'EOF'\nprint(\"hi\")\nEOF\n\n</parameter>\n<parameter=description>\nWrite app.py\n</parameter>\n</function>\n</tool_call>"
+	c, ok := recoverCall(text)
+	if !ok || c.Name != "bash" {
+		t.Fatalf("not recovered: %+v %v", c, ok)
+	}
+	var a map[string]string
+	json.Unmarshal([]byte(c.Args), &a)
+	if a["command"] != "cat > app.py << 'EOF'\nprint(\"hi\")\nEOF" || a["description"] != "Write app.py" {
+		t.Fatalf("args %q", a)
+	}
+	// a whole call in markup that the server did not parse
+	c, ok = recoverCall("<tool_call>\n<function=read>\n<parameter=filePath>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>")
+	if !ok || c.Name != "read" || c.Args != `{"filePath":"src/a.py"}` {
+		t.Fatalf("markup call: %+v %v", c, ok)
+	}
+	// prose with a code block and no markup is a reply
+	if _, ok := recoverCall("Run this:\n```bash\nls\n```\n"); ok {
+		t.Fatal("a plain reply was taken for a call")
+	}
+}
+
+// The LLM repeating a call that gets nowhere is stopped, not left to burn
+// the step budget.
+func TestStuckLoopStops(t *testing.T) {
+	var rs []llm.ChatReply
+	for i := 0; i < 10; i++ {
+		rs = append(rs, call("bash", map[string]any{"command": "ls nothere", "description": "list"}))
+	}
+	l := &steps{replies: rs}
+	a := New(Config{D: firstD1{}, LLM: l, W: open(t)})
+	reply, err := a.Turn(context.Background(), "what is in nothere?")
+	if err != nil || !strings.HasPrefix(reply, "I stopped: I ran the same command 4 times") || len(l.seen) != 4 {
+		t.Fatalf("%d steps, reply %q, %v", len(l.seen), reply, err)
 	}
 }

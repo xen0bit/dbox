@@ -1,0 +1,4 @@
+# the vm image needs only the guest agent binary
+*
+!bin/smolagentd
+!vm/

@@ -1,104 +1,96 @@
 # dbox
 
 A CLI coding assistant that runs every command inside the smolbox x86_64-in-WASM
-sandbox (wazero), with your folder mounted read-only, and that melds a
-**decision model** (LiquidAI d1, typed answers with calibrated probabilities in
-one forward pass) with a small **LLM** (LFM3-1.7B via llama-server). Edits stay
-in an edit buffer; `/diff` shows them and `/apply` writes them back only after
-you approve.
+sandbox (wazero), with your folder mounted read-only. An **LLM** (LFM3-1.7B or
+Bonsai 27B via llama-server) drives with opencode-style tools: `bash`, `read`,
+`edit`, `write`. A **decision model** (LiquidAI d1-2B, typed answers with
+calibrated probabilities in one forward pass) works beside it as a **tool-call
+cache**: before each LLM step it offers the likely next calls from a library of
+calls seen before, and the LLM takes one with `decision(id)` (or
+`decision(id, oldString, newString)` to change a value) instead of writing it.
+Edits stay in an edit buffer; `/diff` shows them and `/apply` writes them back
+only after you approve.
 
 The research log is `docs/JOURNAL.md`: every architecture tried, with its numbers.
 
-## What works best so far
+## How the cache works
 
-**The LLM proposes, the decision model picks** (`--arch pool --k 4 --select decide`).
-LFM3 runs its own tool-calling loop, but each step samples K commands and d1
-chooses which one runs (one `choice` question over the concrete commands).
+- **Templates.** Every call is generalized: programs, subcommands, flags and
+  operators stay literal; values become typed holes (`git diff ⟨path⟩`,
+  `python3 -m pytest ⟨path⟩ -x -q`, `read .go`). Templates have a family, and
+  the library counts which template follows which (the graph).
+- **Library.** A SQLite file per project (`library.db`, its own calls with
+  their arguments), with a **seed** attached (`~/.cache/dbox/seed.db`:
+  templates, transitions and requests harvested from opencode sessions, no
+  arguments).
+- **Each step:** code narrows (the templates that followed the last call, or
+  that began similar requests; their holes filled from this project's earlier
+  calls, the last outputs and the request), then one d1 request ranks about 15
+  concrete calls (~70 ms). Only status, build, test, lint and verification
+  commands, and edits that apply now, are offered; exploration (`ls`, `rg`,
+  `grep`, `cat`), one-off scripts and state-changing commands are not. The top
+  3 are appended to the newest message as `<fast_decisions>`; tools and earlier
+  messages never change, so the prompt cache holds. Every call made is added to
+  the library; templates offered 8 times and never taken stop being offered. A
+  turn that ends stuck is unlearned.
+- **Turn policy:** `answer` (one call, no tools), `inspect` (read-only), `run`
+  (run commands/tests, no edits) or `change` (the full loop). Code classifies
+  the clear cases; d1 chooses an ambiguous one. A read-only turn that tries to
+  edit is stopped and reports the last real result.
 
-| hard suite `heldout3` (20 tasks) | pass |
-|---|---|
-| LFM3-1.7B alone | 13 |
-| LFM3 k=4, majority vote | 12–13 |
-| **LFM3 k=4, d1-2B picks** | **16–17** (3 seeds; vs alone: fixed 12, broke 1) |
-| d1-3B or Clef-Flash 9B picking | 17 |
-| Gemma-4-E4B alone (native tool calls) | 11 |
+Build the seed from opencode databases, and measure the cache on held-out
+sessions:
 
-Bigger decision models and a bigger LLM did not help; decision-model roles
-other than picking the command (stopping, critic, picking the reply) did not
-help either. The original decision-first "snippet flow" (`--arch flow`) is kept
-for comparison.
+    make seed                           # bin/dbox seed corpus/*.db
+    bin/dbox cache eval -d1 -sessions 100 corpus/opencode.db
 
 ## Requirements
 
-- Go 1.27, the sandbox image `dist/smolbox.wasm` (`make wasm` in `vm/`/`build/`)
+- Go 1.27; Docker for `make wasm` (the sandbox image `dist/smolbox.wasm`)
 - d1-2B ONNX weights (downloaded to `~/.cache/pwrq/d1` on first use), ONNX Runtime (CUDA optional)
 - `llama-server` (llama.cpp; `$DBOX_LLAMA_SERVER`, PATH, or `~/Projects/llama.cpp/build/bin`)
 - LFM3-1.7B GGUF (`$DBOX_LLM_MODEL`, `~/.cache/dbox/models`, or `~/Projects/wsp/models`)
-- Optional, in `models/` (not tracked): d1-3B, Clef-Flash, Gemma-4-E4B GGUFs
 
 `dbox doctor` checks all of it.
 
 ## Usage
 
-    make build                          # bin/dbox (make wasm builds the sandbox image, needs Docker)
-    bin/dbox doctor
-    bin/dbox --llm-url http://127.0.0.1:9944 ~/some/project   # the chat UI
-    make run DIR=~/some/project LLM_URL=http://127.0.0.1:9944  # the same
+    make build                          # bin/dbox
+    make wasm                           # the sandbox image (Docker; bash, rg, python3 inside)
+    make run                            # the chat UI on an empty scratch/ folder, LFM3 at full context
+    make run DIR=~/some/project LLM_URL=http://127.0.0.1:9944
     bin/dbox exec --mount DIR -- ls     # one sandboxed command
 
-The chat is a full-screen terminal UI. It streams the LLM's reasoning and reply
-as they are generated, shows d1's route, every command and file edit with its
-output, the checks of d1's results, and learning as it happens; the reply shows
-up before learning finishes. Edits stay in the sandbox until `/apply` (which
-asks first). `/help` lists keys and commands (`/diff /apply /discard /library
-/why /context /compact /trust /think /reset`); ctrl+o shows everything; esc
-stops a turn. `--plain` (or a pipe) gives the line-by-line REPL. The procedure
-library is per project, under `~/.local/share/dbox/projects/`.
-`--trust N` (default 3): the LLM checks a procedure's results against the
-project until N in a row were right, before d1 serves it alone; `--spot M`
-(default 5) still checks every Mth.
+The chat is a full-screen terminal UI. It streams the LLM's reasoning and reply,
+shows d1's offers, every command and file edit with its output (a call taken
+from d1 is marked `d1`). Edits stay in the sandbox until `/apply` (which asks
+first). `/help` lists keys and commands (`/diff /apply /discard /library /why
+/context /compact /think /reset`); ctrl+o shows everything; esc stops a turn.
+`--plain` (or a pipe) gives the line-by-line REPL. The library is per project,
+under `~/.local/share/dbox/projects/`; `--no-learn` uses it without adding.
+`--no-cache` runs the LLM alone (for A/B), `--seed N` makes a run repeatable,
+and `--no-policy` classifies a turn with code only.
 
 ### Benchmarks
 
-Tasks live in `bench/tasks/*.yaml` (fixture, prompt, check), tagged `train`,
-`heldout`, `heldout2`, `heldout3`. Held-out sets: look at aggregates only.
+Tasks live in `bench/tasks/*.yaml` (fixture, prompt, check).
 
-    bin/dbox eval run --arch pool --k 4 --select decide --name myrun heldout3
+    bin/dbox eval run --arch cache --name myrun return_tasker   # the LLM with d1's offers
+    bin/dbox eval run --arch loop --name base return_tasker     # the LLM alone
     bin/dbox eval board
     bin/dbox eval compare RUN_A RUN_B
-    bin/dbox report runs/myrun
-
-Main `eval run` flags:
-
-| flag | meaning |
-|---|---|
-| `--arch flow\|pool` | snippet-graph agent, or LLM-proposes/decision-picks |
-| `--k N`, `--seed S` | pool: samples per step, seed offset |
-| `--select greedy\|vote\|decide` | pool: who picks the next command |
-| `--stop llm\|decide\|either\|verify\|choice\|limit` | pool: who decides to stop |
-| `--reply greedy\|decide` | pool: who picks the final reply |
-| `--prompts act:mixed,...` | pool: LLM prompt variants; `native` / `native@URL` use the server's chat template and tool calling |
-| `--decide d1\|d1-enum\|URL\|split:URL` | decision model: in-process d1-2B, or a llama.cpp `/v1/systemone` server (span reads become choices) |
-| `--llm-model GGUF`, `--llm-url URL`, `--llm-server-template` | which LLM, and render with its own chat template |
-| `--no-llm` | decision model only |
-| `--oracle FILE`, `--deny-llm T` | ablations: stand-in text for LLM templates, or block them |
-| `--grow`, `--store` | flow: self-growing learned snippet store |
-
-Serve a bigger decision model with llama.cpp, then point `--decide` at it:
-
-    llama-server -m models/d1-3B-Q8_0.gguf -ngl 99 --port 9941 -c 16384 -ub 4096 -b 4096
-    bin/dbox eval run --arch pool --k 4 --select decide --decide http://127.0.0.1:9941 heldout3
 
 ## Layout
 
 | path | what |
 |---|---|
-| `cmd/dbox` | CLI: chat, eval, exp, doctor, exec, sh |
-| `internal/agent` | `agent.go` snippet flow; `pool.go` propose/pick; `grow.go` learned snippets; `oracle.go` |
-| `internal/decide` | decision-model backends: in-process d1, `/v1/systemone`, span→choice `Enum`, `Split` |
-| `internal/llm` | llama-server supervisor/client, ChatML, server templates, native tool calls |
-| `internal/d1` | vendored from pwrq (ORT via purego; out-param stack bug fixed here) |
-| `internal/sandbox` | vendored smolbox runtime + workspace/edit buffer |
-| `internal/tmpl`, `templates/` | every prompt and question as versioned YAML; `active.yaml` picks versions |
-| `internal/eval`, `bench/` | benchmark runner, tasks, fixtures, oracle files |
+| `cmd/dbox` | CLI: chat (TUI and plain), seed, cache eval, eval, doctor, exec |
+| `internal/agent` | the LLM loop, the cache's offers and `decision` (`fast.go`), compaction |
+| `internal/cache` | templates (`shape.go`), the SQLite library, seeding, suggesting, offline eval |
+| `internal/tools` | bash, read, edit, write after opencode (edit's matching in `edit.go`) |
+| `internal/decide` | decision-model backends: in-process d1, `/v1/systemone` |
+| `internal/llm` | llama-server supervisor/client, streaming, tool calls |
+| `internal/d1` | vendored from pwrq (ORT via purego) |
+| `internal/sandbox`, `guest/`, `vm/` | smolbox runtime + workspace/edit buffer; the guest agent and image |
+| `internal/eval`, `bench/` | benchmark runner, tasks, fixtures |
 | `docs/JOURNAL.md` | experiment log |
