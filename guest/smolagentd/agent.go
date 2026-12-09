@@ -76,11 +76,16 @@ func (a *agent) exec(req *protocol.Request) *protocol.Response {
 	// pipe), so a `cd` persists even when the command exits 0; a subshell `cd`
 	// does not. A command ending in exit/exec skips the pwd, leaving cwd as-is.
 	script := req.Cmd + "\nrc=$?\npwd >&3\nexit $rc\n"
+	shell := "sh"
+	if _, err := exec.LookPath("bash"); err == nil {
+		shell = "bash"
+	}
 
-	// Setpgid puts sh and everything it spawns in a fresh process group, so a
-	// timeout kill(-pgid) takes down the whole tree — a runaway pipeline cannot
-	// dodge the timeout by forking.
-	cmd := exec.Command("sh", "-c", script)
+	// Commands run in bash (the LLM's tool is bash), falling back to sh in an
+	// image without it. Setpgid puts the shell and everything it spawns in a
+	// fresh process group, so a timeout kill(-pgid) takes down the whole tree —
+	// a runaway pipeline cannot dodge the timeout by forking.
+	cmd := exec.Command(shell, "-c", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = buildEnv(os.Environ(), req.Env)
 	cmd.Stdin = bytes.NewReader(req.Stdin)

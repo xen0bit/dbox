@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/xen0bit/dbox/internal/agent"
-	"github.com/xen0bit/dbox/internal/lib"
 	"github.com/xen0bit/dbox/internal/llm"
 )
 
@@ -118,9 +116,10 @@ type tui struct {
 	turnStart time.Time
 	activity  string
 	llmCalls  int
-	learnLLM  int
-	d1Calls   int
+	d1Calls   int // suggestions taken this turn
 	toks      int
+	shown     int // suggestions offered this session
+	taken     int // and taken
 
 	confirm    bool
 	confirmFor []string
@@ -138,7 +137,7 @@ type tui struct {
 	window  int
 }
 
-var slashCmds = []string{"/apply", "/clear", "/compact", "/context", "/diff", "/discard", "/exit", "/help", "/library", "/mouse", "/quit", "/reset", "/think", "/trust", "/verbose", "/why"}
+var slashCmds = []string{"/apply", "/clear", "/compact", "/context", "/diff", "/discard", "/exit", "/help", "/library", "/mouse", "/quit", "/reset", "/think", "/verbose", "/why"}
 
 const helpText = `keys
   enter            send            alt+enter / ctrl+j   new line
@@ -150,11 +149,10 @@ commands
   /diff            the changes waiting in the sandbox
   /apply [path…]   write them to the project folder (asks first)
   /discard [path…] drop them
-  /library         procedures d1 has learned for this project, and their trust
+  /library         the tool calls d1 knows, most used first
   /why             what the last turn did, step by step
   /context         how full the LLM's context is; the session summary
   /compact         summarize the conversation now
-  /trust [n]       results the LLM checks before d1 serves a procedure alone
   /think [effort]  the LLM's reasoning effort (low, medium, high; off)
   /reset           forget the conversation (the library stays)
   /clear           clear the screen
@@ -296,9 +294,8 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.add(&block{kind: bError, text: "could not start: " + msg.err.Error() + "\n(log: " + m.logTo + ")"})
 		} else {
 			m.s, m.a, m.client = msg.s, msg.a, msg.client
-			procs, _ := lib.Load(m.o.library)
-			m.procs = len(procs)
-			m.add(&block{kind: bInfo, text: fmt.Sprintf("ready · %d procedures in the library · trust %d · trace %s", m.procs, m.o.trust, m.s.Tr.Path())})
+			m.procs = libraryCount(m.s.C)
+			m.add(&block{kind: bInfo, text: fmt.Sprintf("ready · %d tool calls in the library · trace %s", m.procs, m.s.Tr.Path())})
 		}
 		m.refresh()
 	case eventMsg:
@@ -485,22 +482,21 @@ func (m *tui) remember(line string) {
 // turn runs one request off the UI goroutine.
 func (m *tui) turn(line string) tea.Cmd {
 	m.add(&block{kind: bUser, text: line})
-	m.busy, m.turnStart, m.activity = true, time.Now(), "d1 is looking for a procedure"
+	m.busy, m.turnStart, m.activity = true, time.Now(), "d1 is deciding the next step"
 	m.cur = nil
-	m.llmCalls, m.learnLLM, m.d1Calls, m.toks = 0, 0, 0, 0
+	m.llmCalls, m.d1Calls, m.toks = 0, 0, 0
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	m.vp.GotoBottom()
 	m.refresh()
-	a, s, library := m.a, m.s, m.o.library
+	a, s := m.a, m.s
 	return func() tea.Msg {
 		start := time.Now()
 		_, err := a.Turn(ctx, line)
 		cancelled := ctx.Err() != nil
 		cancel()
 		d := turnDoneMsg{err: err, dur: time.Since(start), cancel: cancelled, changes: len(s.W.Changes())}
-		procs, _ := lib.Load(library)
-		d.procs = len(procs)
+		d.procs = libraryCount(s.C)
 		uctx, ucancel := context.WithTimeout(m.ctx, 3*time.Second)
 		d.used, d.w = a.Usage(uctx)
 		ucancel()
@@ -510,36 +506,22 @@ func (m *tui) turn(line string) tea.Cmd {
 }
 
 func (m *tui) footer(dur time.Duration) string {
-	who := "d1 served it"
-	switch {
-	case m.llmCalls > 0 && m.d1Calls > 0:
-		who = "d1 + LLM"
-	case m.llmCalls > 0:
-		who = "LLM"
+	taken := ""
+	if m.d1Calls > 0 {
+		taken = fmt.Sprintf(" · %d taken from d1", m.d1Calls)
 	}
-	learn := ""
-	if m.learnLLM > 0 {
-		learn = fmt.Sprintf(" + %d learning", m.learnLLM)
-	}
-	return fmt.Sprintf("%s · %d LLM calls%s · %.1fs", who, m.llmCalls, learn, dur.Seconds())
+	return fmt.Sprintf("%d LLM calls%s · %.1fs", m.llmCalls, taken, dur.Seconds())
 }
 
 // event turns one agent event into transcript blocks.
 func (m *tui) event(e agent.Event) {
 	switch e.Kind {
-	case "route":
-		m.add(&block{kind: bEvent, text: fmt.Sprintf("◆ d1 → %s (%.2f)", e.Detail, e.Prob), style: stD1})
-		m.activity = "d1 is walking " + strings.TrimPrefix(e.Detail, "procedure ")
 	case "d1":
-		m.d1Calls++
-		m.add(&block{kind: bVerbose, text: fmt.Sprintf("    d1 %s (%.2f)", e.Detail, e.Prob), style: stD1})
+		m.shown += e.Step
+		m.add(&block{kind: bEvent, text: "◆ d1 offers:\n" + indent(e.Detail, "    "), style: stD1})
 	case "llm":
 		m.llmCalls++
-		label := "the LLM is thinking"
-		if e.Src == "check" {
-			label = "the LLM is checking d1's result"
-		}
-		m.activity = fmt.Sprintf("%s (step %d)", label, e.Step)
+		m.activity = fmt.Sprintf("the LLM is thinking (step %d)", e.Step)
 		m.cur = m.add(&block{kind: bAnswer, src: e.Src, step: e.Step, streaming: true})
 	case "delta":
 		b := m.cur
@@ -568,38 +550,23 @@ func (m *tui) event(e agent.Event) {
 	case "tool":
 		if e.Src == "d1" {
 			m.d1Calls++
+			m.taken++
 		}
 		m.add(&block{kind: bTool, src: e.Src, tool: e.Tool, args: e.Detail, running: true})
 		switch e.Tool {
-		case "run":
+		case "bash":
 			m.activity = "running " + firstN(e.Detail, 60)
 		case "read":
 			m.activity = "reading " + e.Detail
-		case "write":
+		case "edit", "write":
 			m.activity = "editing " + e.Detail
 		}
 	case "out":
 		if b := m.lastTool(e.Src, e.Tool); b != nil {
 			b.out, b.code, b.running, b.dirty = e.Detail, e.Code, false, true
 		}
-	case "check":
-		st, mark := stCheck, "?"
-		if e.Prob == 1 {
-			st, mark = stOK, "✓"
-		} else if strings.Contains(e.Detail, "wrong") {
-			st, mark = stBad, "✗"
-		}
-		m.add(&block{kind: bEvent, text: mark + " check: " + e.Detail, style: st})
-	case "handoff":
-		m.add(&block{kind: bEvent, text: "↪ handing over to the LLM: " + e.Detail, style: stCheck})
-	case "learning":
-		if strings.HasPrefix(e.Detail, "writing") {
-			m.learnLLM++
-		}
-		m.activity = "learning: " + e.Detail
-		m.add(&block{kind: bEvent, text: "… " + e.Detail, style: stFaint})
 	case "learn":
-		m.add(&block{kind: bEvent, text: "+ " + e.Detail + " — d1 can serve requests like this now", style: stOK})
+		m.add(&block{kind: bVerbose, text: "+ " + e.Detail, style: stOK})
 	case "compact":
 		m.add(&block{kind: bEvent, text: "⇣ compacted: " + e.Detail, style: stD1})
 	case "reply":
@@ -608,11 +575,7 @@ func (m *tui) event(e agent.Event) {
 		} else {
 			m.add(&block{kind: bAnswer, src: "d1", final: true, text: e.Detail})
 		}
-		if m.o.noLearn {
-			m.activity = "finishing"
-		} else {
-			m.activity = "finishing (learning may follow)"
-		}
+		m.activity = "finishing"
 	case "done":
 	case "note":
 		m.add(&block{kind: bEvent, text: "· " + e.Detail, style: stFaint})
@@ -681,22 +644,12 @@ func (m *tui) slash(line string) (tea.Cmd, bool) {
 			return cmdDoneMsg{blocks: []block{{kind: bInfo, text: "discarded", style: stFaint}}, changes: len(m.s.W.Changes()), procs: -1}
 		}), false
 	case "/library":
-		m.add(&block{kind: bInfo, text: strings.TrimRight(libraryText(m.o.library, m.a.Trust), "\n")})
+		m.add(&block{kind: bInfo, text: strings.TrimRight(libraryText(m.s.C), "\n")})
 	case "/why":
 		m.add(&block{kind: bInfo, text: strings.TrimRight(whyText(m.s), "\n")})
 	case "/reset":
 		m.a.Reset()
 		m.add(&block{kind: bInfo, text: "conversation forgotten (the library stays)", style: stFaint})
-	case "/trust":
-		if len(args) == 1 {
-			n, err := strconv.Atoi(args[0])
-			if err != nil || n < 0 {
-				m.add(&block{kind: bError, text: "usage: /trust N (0: d1 serves without checks)"})
-				break
-			}
-			m.a.Trust, m.o.trust = n, n
-		}
-		m.add(&block{kind: bInfo, text: fmt.Sprintf("trust %d: a procedure's results are checked by the LLM until %d in a row were right; then every %d-th", m.a.Trust, m.a.Trust, m.a.Spot), style: stFaint})
 	case "/think":
 		if len(args) == 1 {
 			if args[0] == "off" {
@@ -828,8 +781,6 @@ func (m *tui) renderTool(b *block, w int) string {
 	switch b.src {
 	case "d1":
 		who = stD1.Render("d1 ")
-	case "check":
-		who = stCheck.Render("chk")
 	}
 	mark := "●"
 	switch {
@@ -842,12 +793,14 @@ func (m *tui) renderTool(b *block, w int) string {
 	}
 	var head string
 	switch b.tool {
-	case "run":
+	case "bash":
 		head = stCmd.Render("$ " + firstN(b.args, w*2))
 	case "read":
 		head = stFaint.Render("read ") + b.args
+	case "edit":
+		head = stFaint.Render("edit ") + b.args
 	case "write":
-		head = stFaint.Render("edit ") + strings.TrimPrefix(b.args, "write ")
+		head = stFaint.Render("write ") + b.args
 	default:
 		head = b.tool + " " + b.args
 	}
@@ -859,13 +812,13 @@ func (m *tui) renderTool(b *block, w int) string {
 	switch {
 	case m.verbose:
 		limit = 0
-	case b.tool == "write":
+	case b.tool == "write" || b.tool == "edit":
 		limit = 30
 	case b.tool == "read":
 		limit = 3
 	}
 	body, more := clipLines(b.out, limit)
-	if b.tool == "write" && b.code == 0 {
+	if (b.tool == "write" || b.tool == "edit") && b.code == 0 {
 		body = renderDiff(body, w)
 	} else {
 		var ls []string
@@ -874,7 +827,7 @@ func (m *tui) renderTool(b *block, w int) string {
 		}
 		body = stFaint.Render(strings.Join(ls, "\n"))
 	}
-	if b.code != 0 && b.tool == "run" {
+	if b.code != 0 && b.tool == "bash" {
 		body += "\n" + stBad.Render(fmt.Sprintf("exit %d", b.code))
 	}
 	if more > 0 {
@@ -889,8 +842,6 @@ func (m *tui) renderAnswer(b *block, w int) string {
 	switch b.src {
 	case "d1":
 		label = stD1.Render("d1")
-	case "check":
-		label = stCheck.Render("check")
 	}
 	pv := previewBlocks(b.raw)
 	reasoning := strings.TrimSpace(strings.TrimSpace(b.reasoning + "\n" + pv.reasoning))
@@ -913,24 +864,20 @@ func (m *tui) renderAnswer(b *block, w int) string {
 		}
 	}
 	if text != "" {
-		if b.src == "check" && !m.verbose && !b.streaming {
-			out = append(out, indent(stCheck.Width(w).Render(firstN(text, w*2)), "  "))
-		} else {
-			out = append(out, indent(renderMarkdown(text, w), "  "))
-		}
+		out = append(out, indent(renderMarkdown(text, w), "  "))
 	}
 	if b.streaming && b.callName != "" {
 		args := agent.PartialArgs(b.callArgs)
 		switch {
-		case b.callName == "write" && args["path"] != "" && args["new"] != "":
-			body := args["new"]
-			out = append(out, stFaint.Render(fmt.Sprintf("  → writing %s · %d lines so far", args["path"], strings.Count(body, "\n")+1)))
+		case (b.callName == "write" && args["content"] != "") || (b.callName == "edit" && args["newString"] != ""):
+			body := args["content"] + args["newString"]
+			out = append(out, stFaint.Render(fmt.Sprintf("  → writing %s · %d lines so far", args["filePath"], strings.Count(body, "\n")+1)))
 			var ls []string
 			for _, l := range strings.Split(lastLines(body, 8), "\n") {
 				ls = append(ls, clipLine(l, w-6))
 			}
 			out = append(out, indent(stFaint.Render(strings.Join(ls, "\n")), "      "))
-		case b.callName == "run" && args["command"] != "":
+		case b.callName == "bash" && args["command"] != "":
 			out = append(out, stFaint.Render("  → $ "+firstN(args["command"], w)))
 		default:
 			out = append(out, stFaint.Render("  → "+b.callName+" "+firstN(b.callArgs, w)))
@@ -995,11 +942,11 @@ func (m *tui) status() string {
 		right = append(right, fmt.Sprintf("%d changed (/diff /apply)", m.changes))
 	}
 	right = append(right, fmt.Sprintf("lib %d", m.procs))
+	if m.shown > 0 {
+		right = append(right, fmt.Sprintf("d1 %d/%d taken", m.taken, m.shown))
+	}
 	if m.window > 0 {
 		right = append(right, fmt.Sprintf("ctx %d%%", 100*m.used/m.window))
-	}
-	if m.o != nil {
-		right = append(right, fmt.Sprintf("trust %d", m.o.trust))
 	}
 	if m.verbose {
 		right = append(right, "verbose")

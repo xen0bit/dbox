@@ -51,7 +51,7 @@ func (w *window) ChatJSON(context.Context, []llm.Msg, map[string]any, float64, i
 func TestCompactLongSession(t *testing.T) {
 	ctx := context.Background()
 	w := &window{size: 4000}
-	a := New(Config{D: fakeD1{}, LLM: w, Context: 4000})
+	a := New(Config{LLM: w, Context: 4000})
 	for i := 0; i < 30; i++ {
 		if _, err := a.loop(ctx, &turn{task: fmt.Sprintf("request %d: %s", i, strings.Repeat("y", 800))}); err != nil {
 			t.Fatalf("turn %d: %v", i, err)
@@ -89,7 +89,7 @@ func TestCompactOnContextError(t *testing.T) {
 	w := &window{size: 3000}
 	// the agent believes the window is far larger, so only the server's
 	// error tells it to compact
-	a := New(Config{D: fakeD1{}, LLM: w, Context: 100000})
+	a := New(Config{LLM: w, Context: 100000})
 	for i := 0; i < 8; i++ {
 		a.history = append(a.history, llm.Msg{Role: "user", Content: strings.Repeat("q", 1200)}, llm.Msg{Role: "assistant", Content: strings.Repeat("r", 1200)})
 	}
@@ -107,11 +107,11 @@ func TestCompactFoldsLongRequest(t *testing.T) {
 	ws := open(t)
 	big := strings.Repeat("line of output\n", 400)
 	ws.WriteFile(ctx, "big.txt", []byte(big))
-	w := &window{size: 2500}
+	w := &window{size: 4500}
 	for i := 0; i < 8; i++ {
-		w.toolCalls = append(w.toolCalls, llm.ToolCall{ID: fmt.Sprint(i), Name: "run", Args: `{"command": "cat big.txt"}`})
+		w.toolCalls = append(w.toolCalls, llm.ToolCall{ID: fmt.Sprint(i), Name: "bash", Args: fmt.Sprintf(`{"command": "cat big.txt # %d", "description": "Show big.txt"}`, i)})
 	}
-	a := New(Config{D: fakeD1{}, LLM: w, W: ws, Context: 2500, Steps: 12})
+	a := New(Config{LLM: w, W: ws, Context: 4500, Steps: 12})
 	reply, err := a.loop(ctx, &turn{task: "read big.txt many times"})
 	if err != nil || !strings.HasPrefix(reply, "reply") {
 		t.Fatalf("reply %q, err %v", reply, err)
@@ -122,7 +122,7 @@ func TestCompactFoldsLongRequest(t *testing.T) {
 }
 
 func TestLearnWindowFromServerError(t *testing.T) {
-	a := New(Config{D: fakeD1{}, LLM: &window{}, Context: 100000})
+	a := New(Config{LLM: &window{}, Context: 100000})
 	err := errors.New(`llm: chat: 400 Bad Request: {"error":{"code":400,"message":"request (40012 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":40012,"n_ctx":32768}}`)
 	if !llm.IsContextError(err) {
 		t.Fatal("not recognised as a context error")
@@ -149,7 +149,7 @@ func (p *plain) ChatJSON(context.Context, []llm.Msg, map[string]any, float64, in
 
 func TestCompactNudge(t *testing.T) {
 	p := &plain{}
-	a := New(Config{D: fakeD1{}, LLM: p, Context: 100000})
+	a := New(Config{LLM: p, Context: 100000})
 	a.history = []llm.Msg{{Role: "user", Content: "a"}, {Role: "assistant", Content: "b"}, {Role: "user", Content: "c"}, {Role: "assistant", Content: "d"}}
 	if err := a.Compact(context.Background()); err != nil || p.n != 2 || a.Summary() != "## Objective\n- go on" {
 		t.Fatalf("nudge: err %v, calls %d, summary %q", err, p.n, a.Summary())

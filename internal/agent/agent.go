@@ -1,8 +1,6 @@
-// Package agent runs dbox turns: the decision model (d1) first, through the
-// project's library of procedures, and a capable LLM when d1 cannot do the
-// request. After the LLM does a request, it may teach the library: it
-// writes a procedure for that kind of request (or fixes the one that
-// failed), checked by replaying it with d1 before it is kept.
+// Package agent runs dbox turns: the LLM drives with four tools (bash,
+// read, edit, write), and the decision model (d1) offers it next tool calls
+// from the library of calls seen before, which it may take with decision.
 package agent
 
 import (
@@ -12,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xen0bit/dbox/internal/cache"
 	"github.com/xen0bit/dbox/internal/decide"
 	"github.com/xen0bit/dbox/internal/llm"
 	"github.com/xen0bit/dbox/internal/sandbox"
@@ -20,8 +19,7 @@ import (
 )
 
 // Workspace is the sandbox as the agent needs it: the tools' workspace,
-// plus the edit buffer's changes and snapshots (replay walks a procedure on
-// the project as it was before the turn, then puts it back).
+// plus the edit buffer's changes and snapshots.
 type Workspace interface {
 	tools.Workspace
 	Changes() []sandbox.Change
@@ -30,46 +28,50 @@ type Workspace interface {
 	Restore(context.Context, sandbox.Snapshot) error
 }
 
-// Chatter is an OpenAI-compatible chat endpoint (*llm.Client): tool calls
-// for the loop, schema-constrained JSON for authoring.
+// Chatter is an OpenAI-compatible chat endpoint (*llm.Client).
 type Chatter interface {
 	Chat(ctx context.Context, msgs []llm.Msg, tools []llm.Tool, temperature float64, seed, maxTokens int) (llm.ChatReply, error)
-	ChatJSON(ctx context.Context, msgs []llm.Msg, schema map[string]any, temperature float64, seed, maxTokens int) (llm.ChatReply, error)
 }
 
 // Config is what an agent is built from.
 type Config struct {
-	D      decide.Model
-	LLM    Chatter // the fallback LLM; nil: d1 only
-	Author Chatter // writes procedures; nil: LLM
-	W      Workspace
-	Trace  *trace.Writer
+	D     decide.Model
+	LLM   Chatter // nil: no LLM, nothing can be done
+	W     Workspace
+	Trace *trace.Writer
 
-	Library string // the project's procedure library (a directory); "": no library, the LLM does everything
-	Learn   bool   // let the LLM add and fix procedures
-	Seeds   string // example procedures shown to the author for the format (templates/library)
+	Cache    *cache.DB     // the project's tool-call library; nil: no suggestions
+	Learn    bool          // add this session's tool calls to the library
+	Suggest  cache.Options // how many calls to consider and offer
+	Deadline time.Duration // the most suggesting may hold up an LLM step (default 400ms)
+	// Force: when d1 gives an offer at least this probability, the LLM's
+	// step starts as a decision call, and the LLM only picks the number (0:
+	// none fits, then it writes its own call). 0: never.
+	Force float64
+	// Examples: the conversation starts with a fixed example of offers
+	// being taken (it never changes, so the prompt cache holds).
+	Examples bool
+	// Policy: let d1 classify a turn whose request has no clear verb or
+	// question. Off: code alone (deterministic, for tests/evals).
+	Policy bool
 
-	Context  int          // the LLM's context window in tokens; 0: ask the endpoint, else 16384
-	Steps    int          // LLM loop step limit (default 12)
-	Trust    int          // checked-right results before a procedure serves unchecked; 0: always unchecked
-	Spot     int          // a trusted procedure's every Spot-th result is checked anyway; 0: never
-	Seed     int          // LLM sampling seed
-	Attempts int          // author attempts per procedure (default 3)
-	Limits   tools.Limits // what tools show
-	Events   func(Event)  // progress, for the UI
+	Context int          // the LLM's context window in tokens; 0: ask the endpoint, else 16384
+	Steps   int          // LLM loop step limit (default 12)
+	Seed    int          // LLM sampling seed
+	Limits  tools.Limits // what tools show
+	Events  func(Event)  // progress, for the UI
 }
 
 // Event is progress for the UI.
 type Event struct {
-	// route, d1 (a decision), llm (an LLM call starts), delta (a piece of
+	// d1 (suggestions offered), llm (an LLM call starts), delta (a piece of
 	// its reply), llm_done, tool (a tool call starts), out (its output),
-	// check, handoff, learn, compact, reply (the answer, before learning),
-	// done (the turn's outcome), note
+	// learn, compact, reply (the answer), done (the turn's outcome), note
 	Kind   string
 	Detail string
 	Prob   float64
-	Src    string // tool/llm: d1, llm, check (who acts); delta: content, reasoning or call
-	Tool   string // tool/out: read, write, run; delta call: the tool's name, on its first piece
+	Src    string // tool/llm: d1 (a suggestion taken) or llm; delta: content, reasoning or call
+	Tool   string // tool/out: bash, read, edit, write; delta call: the tool's name, on its first piece
 	Code   int    // out: exit code
 	Step   int    // llm, llm_done: the step
 }
@@ -81,6 +83,15 @@ type Agent struct {
 	turn    int
 	history []llm.Msg // earlier requests and replies, for the LLM's context
 	files   []string
+	offers  int // suggestions numbered so far
+	// a call's output when it last ran this session, and the calls that
+	// gave the same output twice: running them again tells nothing new
+	lastOut map[string]string
+	same    map[string]bool
+	force   struct {
+		tried        bool
+		prefix, stop string // how the LLM's template starts and ends a decision call
+	}
 
 	checkpoint  string  // summary of the older conversation (compaction); "" before any
 	recent      string  // the turns kept beside it, as text
@@ -93,13 +104,11 @@ func New(c Config) *Agent {
 	if c.Steps == 0 {
 		c.Steps = 12
 	}
-	if c.Attempts == 0 {
-		c.Attempts = 3
+	a := &Agent{Config: c, tools: tools.New(c.W, c.Limits)}
+	if c.Examples {
+		a.offers = exampleOffers // the session's numbers follow the example's
 	}
-	if c.Author == nil {
-		c.Author = c.LLM
-	}
-	return &Agent{Config: c, tools: tools.New(c.W, c.Limits)}
+	return a
 }
 
 // Reset forgets the conversation.
@@ -111,8 +120,26 @@ func (a *Agent) SetFiles(files []string) { a.files = files }
 // Turn handles one request.
 func (a *Agent) Turn(ctx context.Context, task string) (string, error) {
 	a.turn++
-	t := &turn{task: task, start: time.Now(), snap: a.W.Snapshot()}
-	reply, err := a.run(ctx, t)
+	t := &turn{task: task, start: time.Now(), snap: a.W.Snapshot(), policy: a.policyFor(ctx, task)}
+	var reply string
+	var err error
+	if t.policy == policyAnswer {
+		reply, err = a.answer(ctx, t)
+	} else {
+		reply, err = a.loop(ctx, t)
+	}
+	// a turn that got nowhere, or ran out of budget, must not teach the
+	// library its flailing calls (the reads/tests of a clean turn stay)
+	if a.Cache != nil && a.Learn && (err != nil || t.outcome == "stuck" || t.outcome == "step_limit") {
+		uctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		for _, l := range t.fast.learned {
+			if uerr := a.Cache.Unlearn(uctx, l.template, l.args, l.prev); uerr != nil {
+				a.cacheNote("unlearn", uerr)
+				break
+			}
+		}
+		cancel()
+	}
 	rec := trace.Record{Kind: trace.KindTurn, Turn: a.turn, MS: ms(t.start), Task: task, Reply: reply, Steps: len(t.steps), Outcome: t.outcome}
 	if err != nil {
 		rec.Error, rec.Outcome = err.Error(), "error"
@@ -128,23 +155,25 @@ func (a *Agent) Turn(ctx context.Context, task string) (string, error) {
 // turn is one request's state.
 type turn struct {
 	task    string
+	policy  policy // what the request asks for; sets the tools and the budget
 	start   time.Time
-	snap    sandbox.Snapshot // the project before the turn
-	steps   []step           // tool calls made (by d1's walk or the LLM)
-	llmRan  bool             // the LLM loop handled the request
-	outcome string           // library, library-checked, replied, step_limit, ...
-	hint    string           // for the LLM: why d1's result was rejected
+	snap    sandbox.Snapshot  // the project before the turn
+	blocked bool              // a read-only turn tried to change a file
+	steps   []step            // tool calls made
+	outcome string            // replied, step_limit, no_llm
+	fast    fastState         // the cache's suggestions and what it learned
+	repeats map[string]int    // the LLM's calls this turn, by name and arguments
+	lastOut map[string]string // ... and the output each last gave
+	block   string            // the suggestions offered with the request
 }
 
 // step is one tool call and what it showed.
 type step struct {
-	Src  string // d1 or llm
+	Src  string // d1 (a suggestion taken) or llm
 	Tool string
-	Args string // as shown: the path, the command, the edit
+	Args string // the call's arguments (JSON)
 	Out  string
 	Code int
-	// write: the edit itself, to record it
-	Path, Old, New string
 }
 
 func (a *Agent) emit(kind, detail string, p float64) {

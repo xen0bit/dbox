@@ -14,14 +14,14 @@ import (
 // arguments are unfinished JSON. Creating a file is the usual case (the
 // LLM writes a whole program in one call). The complete lines it got
 // through are written, and the LLM is told where the file stops, so the
-// next step continues it; nothing is thrown away.
+// next step continues it with edit; nothing is thrown away.
 
 func cutOffNote(budget int, what string) string {
 	if what == "" {
 		what = "Nothing was done."
 	}
 	return fmt.Sprintf("error: this call was cut off: a reply holds about %d tokens and the call ran past that. %s "+
-		"Write a long file in parts: create it with the first part (old empty), then add each further part with another write whose old is the file's last few lines and whose new is those lines followed by the next part. Keep each part well under the limit.", budget, what)
+		"Write a long file in parts: create it with write and the first part, then add each further part with edit, oldString the file's last few lines and newString those lines followed by the next part. Keep each part well under the limit.", budget, what)
 }
 
 // salvage handles a call whose arguments are not valid JSON. It returns
@@ -32,21 +32,21 @@ func (a *Agent) salvage(ctx context.Context, rt recTools, c llm.ToolCall, budget
 	if !cut {
 		return "error: arguments are not valid JSON", keepArgs(m, "")
 	}
-	path, nw := m["path"], m["new"]
-	if c.Name == "write" && path != "" && m["old"] == "" {
+	path, nw := m["filePath"], m["content"]
+	if c.Name == "write" && path != "" {
 		if i := strings.LastIndexByte(nw, '\n'); i >= 0 {
 			nw = nw[:i+1] // whole lines only
 		} else {
 			nw = ""
 		}
 		if nw != "" {
-			res := rt.Write(ctx, path, "", nw)
+			res := rt.Write(ctx, path, nw)
 			if res.Code == 0 {
 				a.emit("note", fmt.Sprintf("the LLM's write ran past the reply limit; kept the first %d lines of %s and asked it to continue", strings.Count(nw, "\n"), path), 0)
 				ls := strings.Split(strings.TrimRight(nw, "\n"), "\n")
 				tail := ls[max(len(ls)-3, 0):]
-				return cutOffNote(budget, fmt.Sprintf("The first %d lines of %s were written. It now ends with:\n%s\nContinue the file from there with write, old set to those last lines and new set to them followed by the next part.",
-					len(ls), path, strings.Join(tail, "\n"))), keepArgs(map[string]string{"path": path, "old": "", "new": nw}, "")
+				return cutOffNote(budget, fmt.Sprintf("The first %d lines of %s were written. It now ends with:\n%s\nContinue the file from there with edit, oldString set to those last lines and newString set to them followed by the next part.",
+					len(ls), path, strings.Join(tail, "\n"))), keepArgs(map[string]string{"filePath": path, "content": nw}, "")
 			}
 		}
 	}
@@ -55,15 +55,17 @@ func (a *Agent) salvage(ctx context.Context, rt recTools, c llm.ToolCall, budget
 }
 
 // keepArgs is valid JSON for the history: the arguments that were read,
-// with new replaced by note when given.
+// with the long text field (content, newString) replaced by note when given.
 func keepArgs(m map[string]string, note string) string {
 	k := map[string]string{}
 	for key, v := range m {
 		k[key] = v
 	}
 	if note != "" {
-		if _, ok := k["new"]; ok {
-			k["new"] = note
+		for _, f := range []string{"content", "newString"} {
+			if _, ok := k[f]; ok {
+				k[f] = note
+			}
 		}
 	}
 	b, _ := json.Marshal(k)

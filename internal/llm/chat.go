@@ -176,17 +176,50 @@ const thinkTokens = 12000
 // OpenAI-compatible endpoint; llama-server renders the model's own tool
 // format with --jinja).
 func (c *Client) Chat(ctx context.Context, msgs []Msg, tools []Tool, temperature float64, seed, maxTokens int) (ChatReply, error) {
-	return c.chat(ctx, msgs, tools, temperature, seed, maxTokens, nil)
+	return c.chat(ctx, msgs, tools, temperature, seed, maxTokens, nil, Extra{})
+}
+
+// Extra are a completion's less common settings.
+type Extra struct {
+	// Prefill starts the reply: the model continues it (llama-server's
+	// continue_final_message). The prompt before it is unchanged, so the
+	// prompt cache holds. The reply's calls are parsed with it included.
+	Prefill string
+	Stop    []string
+}
+
+// ChatWith is Chat with extra settings.
+func (c *Client) ChatWith(ctx context.Context, msgs []Msg, tools []Tool, temperature float64, seed, maxTokens int, x Extra) (ChatReply, error) {
+	return c.chat(ctx, msgs, tools, temperature, seed, maxTokens, nil, x)
 }
 
 // ChatJSON runs one completion whose content must match a JSON schema (the
 // server constrains generation to it), with the client's thinking setting
 // (whose sampling replaces temperature).
 func (c *Client) ChatJSON(ctx context.Context, msgs []Msg, schema map[string]any, temperature float64, seed, maxTokens int) (ChatReply, error) {
-	return c.chat(ctx, msgs, nil, temperature, seed, maxTokens, schema)
+	return c.chat(ctx, msgs, nil, temperature, seed, maxTokens, schema, Extra{})
 }
 
-func (c *Client) chat(ctx context.Context, msgs []Msg, tools []Tool, temperature float64, seed, maxTokens int, schema map[string]any) (ChatReply, error) {
+func (c *Client) chat(ctx context.Context, msgs []Msg, tools []Tool, temperature float64, seed, maxTokens int, schema map[string]any, x Extra) (ChatReply, error) {
+	wire := wireMsgs(msgs)
+	if x.Prefill != "" {
+		wire = append(wire, map[string]any{"role": "assistant", "content": x.Prefill})
+	}
+	req, err := c.request(wire, tools, temperature, seed, maxTokens, schema)
+	if err != nil {
+		return ChatReply{}, err
+	}
+	if x.Prefill != "" {
+		req["continue_final_message"] = true
+		req["add_generation_prompt"] = false
+	}
+	if len(x.Stop) > 0 {
+		req["stop"] = x.Stop
+	}
+	return c.send(ctx, req)
+}
+
+func wireMsgs(msgs []Msg) []map[string]any {
 	var wire []map[string]any
 	for _, m := range msgs {
 		w := map[string]any{"role": m.Role, "content": m.Content}
@@ -202,10 +235,19 @@ func (c *Client) chat(ctx context.Context, msgs []Msg, tools []Tool, temperature
 		}
 		wire = append(wire, w)
 	}
+	return wire
+}
+
+func wireTools(tools []Tool) []any {
 	var ts []any
 	for _, t := range tools {
 		ts = append(ts, map[string]any{"type": "function", "function": map[string]any{"name": t.Name, "description": t.Description, "parameters": t.Params}})
 	}
+	return ts
+}
+
+func (c *Client) request(wire []map[string]any, tools []Tool, temperature float64, seed, maxTokens int, schema map[string]any) (map[string]any, error) {
+	ts := wireTools(tools)
 	req := map[string]any{"messages": wire, "temperature": temperature, "seed": seed, "max_tokens": maxTokens, "cache_prompt": true,
 		"chat_template_kwargs": map[string]any{"enable_thinking": false}}
 	if c.Think != "" {
@@ -221,6 +263,10 @@ func (c *Client) chat(ctx context.Context, msgs []Msg, tools []Tool, temperature
 	if schema != nil {
 		req["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "answer", "schema": schema}}
 	}
+	return req, nil
+}
+
+func (c *Client) send(ctx context.Context, req map[string]any) (ChatReply, error) {
 	onDelta := streamOf(ctx)
 	if onDelta != nil {
 		req["stream"] = true
@@ -276,4 +322,77 @@ func (c *Client) chat(ctx context.Context, msgs []Msg, tools []Tool, temperature
 		r.Calls = append(r.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Args: tc.Function.Arguments})
 	}
 	return r, nil
+}
+
+// CallPrefix finds how the model's template writes a call of tool name
+// with param first: the text a reply starts with up to param's value
+// (prefix), and the text that ends the call (stop). It renders a call
+// through the server's /apply-template, so it follows any template.
+func (c *Client) CallPrefix(ctx context.Context, tools []Tool, name, param string) (prefix, stop string, err error) {
+	const mark = "917253"
+	render := func(msgs []Msg) (string, error) {
+		body, _ := json.Marshal(map[string]any{"messages": wireMsgs(msgs), "tools": wireTools(tools),
+			"chat_template_kwargs": map[string]any{"enable_thinking": c.Think != ""}})
+		hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"/apply-template", bytes.NewReader(body))
+		if err != nil {
+			return "", err
+		}
+		hr.Header.Set("Content-Type", "application/json")
+		hc := c.HTTP
+		if hc == nil {
+			hc = http.DefaultClient
+		}
+		resp, err := hc.Do(hr)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Prompt string `json:"prompt"`
+		}
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || out.Prompt == "" {
+			return "", fmt.Errorf("llm: %s has no /apply-template", c.URL)
+		}
+		return out.Prompt, nil
+	}
+	user := []Msg{{Role: "user", Content: "u"}}
+	gen, err := render(user)
+	if err != nil {
+		return "", "", err
+	}
+	args, _ := json.Marshal(map[string]any{param: json.Number(mark)})
+	withCall, err := render(append(user, Msg{Role: "assistant", Calls: []ToolCall{{ID: "x", Name: name, Args: string(args)}}},
+		Msg{Role: "tool", CallID: "x", Content: "r"})) // a last call would be taken as a reply to continue
+	if err != nil {
+		return "", "", err
+	}
+	i := strings.Index(withCall, mark)
+	if i < 0 {
+		return "", "", fmt.Errorf("llm: the template does not show call arguments")
+	}
+	// the call starts where the rendering with it leaves the generation
+	// prompt (an empty thinking block in between is the template's own)
+	n := 0
+	for n < len(gen) && n < i && gen[n] == withCall[n] {
+		n++
+	}
+	prefix = withCall[n:i]
+	for _, t := range []string{"</think>", "<think>"} {
+		prefix = strings.TrimPrefix(strings.TrimLeft(prefix, " \n"), t)
+	}
+	prefix = strings.TrimLeft(prefix, " \n")
+	if !strings.Contains(prefix, name) {
+		return "", "", fmt.Errorf("llm: could not find the call's start in the template (%q)", prefix)
+	}
+	// the call ends with the last line before the message's end
+	rest := withCall[i+len(mark):]
+	if j := strings.Index(rest, "<|"); j >= 0 {
+		rest = rest[:j]
+	}
+	lines := strings.Split(strings.TrimSpace(rest), "\n")
+	stop = strings.TrimSpace(lines[len(lines)-1])
+	if stop == "" || strings.Contains(stop, mark) {
+		return "", "", fmt.Errorf("llm: could not find the call's end in the template")
+	}
+	return prefix, stop, nil
 }
